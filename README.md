@@ -13,7 +13,7 @@
 | AAOS 站级调度服务 | 接收观测线程的领任务请求，调用外部算法，生成执行号并将任务交给观测线程。 |
 | AAOS 观测线程与设备服务 | 控制转台、圆顶和相机，保存图像，处理安全联锁和设备停止。现场始终有权拒绝或中止观测。 |
 
-以 AAOS `93c4bd3` 为例，观测线程在 `drivers/thread.c` 的 `__ObservationThread_cycle()` 中调用 `scheduler_get_task_by_telescope_id()`，经 RPC 到达站级服务。在 `unix_stream` 模式下，`drivers/scheduler.c` 中的 `__Scheduler_ipc_write_and_read()` 连接本服务的 Unix 域套接字。Python 端由 [handle()](src/ocs_scheduler/aaos/protocol.py) 解析请求，依次调用 [get_next_task()](src/ocs_scheduler/scheduler.py) 和 [select_next()](src/ocs_scheduler/algorithm/selector.py)，最后由 [encode()](src/ocs_scheduler/aaos/siu.py) 组装调度信息单元（SIU）或等待答复。
+以 AAOS `93c4bd3` 为例，观测线程在 `drivers/thread.c` 的 `__ObservationThread_cycle()` 中调用 `scheduler_get_task_by_telescope_id()`，经 RPC 到达站级服务。在 `unix_stream` 模式下，`drivers/scheduler.c` 中的 `__Scheduler_ipc_write_and_read()` 使用旧 Unix 域套接字。本版服务改为单条双向 TCP 长连接，由虚拟 AAOS 接入。原生 C 端保持原样，不能直连新协议。Python 端由 [handle()](src/ocs_scheduler/aaos/protocol.py) 解析请求，依次调用 [get_next_task()](src/ocs_scheduler/scheduler.py) 和 [select_next()](src/ocs_scheduler/algorithm/selector.py)，最后由 [encode()](src/ocs_scheduler/aaos/siu.py) 组装调度信息单元（SIU）或等待答复。
 
 **接入进度**　AAOS 已有领任务和内部状态上报路径。本仓库实现了调度侧接口。要连续观测，台站还需提供适配端，发送现场条件、登记执行号、核实图像并回传结果。仅接通原生领任务接口时，没有有效条件会返回 `stale_conditions`，已有派发却未收到结果时会返回 `unresolved_dispatch`。完整原生进程链和实机停稳时间仍待联调。
 
@@ -56,14 +56,9 @@ sequenceDiagram
 
 **如果通信中断**，同一次询问可用相同的 `request_id` 重试。原派发尚未绑定且条件仍允许时，算法重放原答复。已经绑定或结果不明时，适配端可发 `reconcile` 让算法反查现场。重复回报沿用 `event_id`，避免重复计帧。原生的 `scheduler_update_task_status(task_id, status)` 只更新 AAOS 侧状态，无法单独确定实存帧数。
 
-### 两个套接字由谁监听
+### TCP 通信
 
-| 地址 | 监听方 | 调用方和用途 |
-| --- | --- | --- |
-| `ocs-scheduler serve --socket …` | 本仓库的 Python 服务 | AAOS 的 `sock_file` 指向此路径。站级服务发 `request`，适配端通过新连接发 `conditions`、`bind`、`sent`、`result` 等消息。 |
-| [配置](config/scheduler.yaml)中的 `station_socket` | 台站适配端 | 算法按需调用 `control` 请求中断或唤醒，调用 `query` 核对原派发，调用 `etc` 求解曝光方案。 |
-
-两个地址应不同。示例配置将 `station_socket` 设为 `null`，此时算法只返回控制建议，不能主动发出中断或查询现场。台站须独立执行安全联锁。消息样例、编号约定和原生等待兼容方式见 [AAOS.md](AAOS.md)。
+虚拟台站主动连接调度器。领任务、条件、绑定、执行、回报与反向 control、query、etc 共享同一个会话。双方均可在等待回复时处理反向消息。详见 [AAOS.md](AAOS.md)。
 
 ## 独立运行算法
 
@@ -95,27 +90,31 @@ python examples/replay.py
 
 ## 启动调度服务
 
-准备一个独立的 PostgreSQL 数据库，账号需要在库中创建 `ocs` schema 的权限。将真实凭据保存在环境变量或本地 PostgreSQL 配置中。以下示例使用本机的空测试库。
+首次在仓库根目录运行以下命令。已有 .env 时沿用原有密钥。镜像使用 Python 3.11，数据库使用 PostgreSQL 16。仅在 Docker 内网监听，主机无发布端口。
 
 ```bash
-createdb ocs_demo
-export OCS_DSN='dbname=ocs_demo'
-ocs-scheduler init
-ocs-scheduler load examples/requests.json
-ocs-scheduler plan 2026-12-14T12:00:00Z 2026-12-14T22:00:00Z
-ocs-scheduler serve --socket "$HOME/.ocs-demo/scheduler.sock"
+if [ ! -e .env ]; then
+  (umask 077
+   echo POSTGRES_PASSWORD=$(openssl rand -hex 24)
+   echo AAOS_KEY=$(openssl rand -hex 32)) > .env
+fi
+docker compose config -q
+docker compose up --build -d --wait
+docker compose logs -f aaos-simulator scheduler
 ```
 
-另开终端，在同一仓库激活虚拟环境后发起一次原生格式的询问。
+[模拟配置](config/simulation.yaml) 默认从 UTC 2026-12-14 14:00 开始，以 60 倍运行 10 小时，在第 130 模拟秒注入可观测 L0。普通任务来自 examples/requests.json，模拟器按场景重设编号和窗口。将 alert_after_s 设为 null 可关闭注入。虚拟设备模拟准备、曝光和读出，仅记录帧数，不写 FITS。示例站点和安全条件只供模拟。
+
+看到 NIGHT COMPLETE 后本轮结束。三个容器保持运行。原卷重启会恢复同一轮，重新演示请按 [部署与验收](DEPLOYMENT.md) 使用独立项目。时钟由首次握手建立，两个容器位于同一主机，使用相同时间锚点和单调时钟。停机期间模拟时间仍前进。
+
+手动运行时，调度器需要 OCS_DSN，双方需要相同的 AAOS_KEY。先运行 ocs-scheduler init，再分别启动下列命令。
 
 ```bash
-source .venv/bin/activate
-python examples/mock_aaos.py "$HOME/.ocs-demo/scheduler.sock"
+ocs-scheduler serve --host 127.0.0.1 --port 9100 --state /tmp/ocs-server
+ocs-scheduler simulate --host 127.0.0.1 --port 9100 --state /tmp/ocs-device
 ```
 
-服务使用真实 UTC 时钟。没有新鲜的现场条件时应返回 `WAIT`，即使示例队列里有目标。若要复现能够下发任务的完整通信过程，使用下面的固定时间集成测试。不要把演示条件当成实机安全许可。
-
-- [配置文件](config/scheduler.yaml) 每个进程对应一台望远镜。使用 `ocs-scheduler --config config/site.local.yaml ...` 指定站点。套接字父目录权限应为 0700。异常退出后如有遗留套接字，先确认没有活动进程再移除。
+- [配置文件](config/scheduler.yaml) 每个进程对应一台望远镜。使用 `ocs-scheduler --config config/site.local.yaml ...` 指定站点。以下为独立工具说明，离线命令使用真实 UTC，不要混入模拟库。在线回调须在常驻连接内发起。
 - 由上游通过 `load` 或 `push` 提交批准的需求，每个观测夜由台站定时调用一次 `plan`，起止时间须包含时区。未做初排也可以执行实时选择。
 - `conditions FILE` 更新一次现场快照。`query` 查看未结派发和抢占建议。`result FILE` 登记最终结果。输入文件使用对应消息中嵌套对象的内容。
 - [AAOS 接口说明](AAOS.md) 列出消息实例、既有能力、等待兼容方式及待联调部分。
@@ -136,6 +135,7 @@ python examples/mock_aaos.py "$HOME/.ocs-demo/scheduler.sock"
 - 优先级取 0～99，默认 10。普通任务先扣除补偿，最低到 0，再取该值和距最晚开始时刻所剩完整步数的较小者，默认每步 600 秒。L2 依次比较截止时刻、原始优先级、队列编号。普通任务可利用预留空档，此处与两米方案的严格后随优先有差异。
 - 默认最小高度 30°、最大大气质量 2、最小月距 45°、最大月面照明比例 1。end 可省略，L2 必填。光谱默认关闭，现场完成元件映射后才可配置对应的 modes 与 filters。
 - samples 为采样次数，nframes 为每次的帧数，实际下发只填本次还要拍的帧数。间隔按开始到开始计算，cadence_s 为秒，或传 SIU 目标管理字段 cadence（小时），不可同时填写。缺少 started_at 时用派发时刻估算。允许累计时沿用首批有效帧的起点，仪器或探测器变化会恢复整组帧数。
+
 ## 目标坐标
 
 `load` 和 `push` 接收 ICRS 十进制度坐标，赤经 `ra` 取 [0, 360)，赤纬 `dec` 取 [−90, 90]。约定位置参考历元为 J2000.0。调度器按固定方向计算，不传播自行。上游须在提交前将其他参考系的坐标转换为 ICRS。仅凭历元 2000.0 无法判断参考系。
@@ -159,7 +159,6 @@ python azel_astropy.py \
 - `epoch` 为星表位置参考历元（儒略年 TT，默认 2000.0）。`pm_ra_cosdec` 和 `pm_dec` 单位为 mas/yr，默认零。前者已包含 cos(Dec)，不要重复相乘。
 - `parallax` 为正的周年视差（mas）。距离未知时省略，只按切平面匀速模型推算自行。`radial_velocity` 单位为 km/s，远离为正，默认零，非零时须提供正视差。
 - `elevation` 是 WGS84 椭球高（米），默认零。上述选项用于独立指向计算，调度请求和 AAOS 报文未新增星表字段。
-
 
 ## 数据库与派发记录
 

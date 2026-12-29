@@ -20,5 +20,3 @@ night_boundary_hour: 12
 nside: 1024
 urgency_step_s: 600
 max_retries: 1
-# Adapter endpoint for CONTROL, QUERY and optional ETC. Leave null for offline operation.
-station_socket: null

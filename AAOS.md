@@ -1,6 +1,23 @@
 # AAOS 接入说明
 
-## 已核对的原生路径
+## TCP v1 与虚拟台站
+
+本版的服务端与虚拟台站只使用一条双向 TCP 长连接。默认端点为 scheduler:9100。每帧以大端无符号 32 位整数表示后续 UTF-8 JSON 对象的字节数，允许 1 至 65536 字节，末尾不加 NUL。错误长度、截断或无效 JSON 会关闭会话。仅用于隔离的 Compose 网络，握手密钥明文传输，不要对公网开放。
+
+首帧为 `{"v":1,"kind":"hello","run":"night-01","tel_id":1001,"key":"<部署密钥>"}`。调度器返回 welcome、session、utc 和 anchor。有效新连接替换旧会话，原会话的未完成调用失败。握手后普通消息示例如下。
+
+```json
+{"v":1,"id":"a1","kind":"request","body":{"GENERAL-INFO":{"operate":"bind"},"TELESCOPE-INFO":{"tel_id":1001},"receipt":{"dispatch_id":"D17","task_id":"81"}}}
+{"v":1,"id":"s1","kind":"response","reply_to":"a1","body":{"ack":"D17"}}
+```
+
+body 是本文后续的业务对象。回复按 reply_to 分发，超时后的迟到回复丢弃。业务失败时 body 包含 error。每 5 秒真实时间发送 ping，收到后回 pong，连续 15 秒无消息则断开。重连按 1、2、4 秒退避至 30 秒并加入抖动。任务编号和事件编号跨连接保持不变。
+
+虚拟台站遇到网络中断继续执行当前曝光，原子替换 /state/device.json，保留未确认结果。恢复后先校验时间锚点和派发记录，重发原结果，收到确认才申请下一任务。调度器以 tel_id 和 event_id 去重。同编号不同内容视为冲突。
+
+## 已核对的原生路径（仅作迁移参考）
+
+原生 C 客户端仍使用旧协议，不能直接连接本版 TCP 端点。以下原生路径保留供后续适配参考。
 
 依据 AAOS 本地源码版本 `93c4bd3`。观测线程调用 `scheduler_get_task_by_telescope_id` 或名称入口，经 RPC 到台站。台站的 `__Scheduler_get_task_by_telescope_id` 在 `unix_stream` 模式下调用 `__Scheduler_ipc_write_and_read`，按配置的 `sock_file` 主动连接 Python 监听端。每次请求一个连接。不要让两个进程同时监听同一路径。
 
@@ -91,7 +108,7 @@
 {"action":"INTERRUPT","dispatch_id":"D17","qid":7}
 ```
 
-台站适配端读取建议，立即复核当前执行号和派发号，以动作、派发号和 qid 去重，决定是否安全停止。若已在执行另一项任务，应拒绝旧命令。空闲时的 `WAKEUP` 仅建议重新询问。设置独立的 `station_socket` 后，算法通过适配端发送控制命令。未设置时仅返回建议。适配端应在告警到达时读取建议，并定期复查尚未可观测的告警。受理中断并不释放占用。
+台站适配端读取建议，立即复核当前执行号和派发号，以动作、派发号和 qid 去重，决定是否安全停止。若已在执行另一项任务，应拒绝旧命令。空闲时的 `WAKEUP` 仅建议重新询问。在线时通过现有 TCP 会话发送控制命令，离线时仅返回建议。适配端应在告警到达时读取建议，并定期复查尚未可观测的告警。受理中断并不释放占用。
 
 ### 执行完成或终止
 
@@ -120,8 +137,8 @@
 | 算法 → 台站 | control | command 包含 action、qid、command_id，中断另带 dispatch_id。返回同一 command_id 和布尔值 accepted。未知和超时保留占用，收到同一命令不得重复操作设备。 |
 | 算法 → 台站 | etc | request 带 mag_lim 且没有 exptime。须返回正数 exptime 和整数 nframes，总曝光不能超过 7200 秒。没有可用解则拒绝入队。 |
 
-算法主动调用使用配置中的 station_socket，须与领任务的监听地址不同。该地址指向实现以上消息的站级适配端，不能直接指向相机或线程 RPC。push 和套接字 conditions 可触发控制检查。未配置时只给 advice，不能主动停止设备、查询现场或求解曝光。设备安全由台站独立保障。
+算法通过相同的会话调用台站。push 和 conditions 可触发控制检查。设备安全由台站独立保障。
 
-字段按 AAOS 93c4bd3 的 drivers/thread.c 和 drivers/scheduler.c 读取路径确定。targ_id 是 J2000 坐标对应的 HEALPix RING 像元，nside 默认为 1024，须与台站一致。像元不具有需求唯一性。显式 category 优先，缺省普通任务用 private，后随任务用 ToO，降级仍保留来源。在接入科学数据权限管理前，请上游显式指定正确类别。原生任务编号由台站生成，跨 cJSON 的数值要核验往返精度。天气保留名沿用原生拼写 `bad wearther`，不能当目标名使用。
+字段按 AAOS 93c4bd3 的 drivers/thread.c 和 drivers/scheduler.c 读取路径确定。调度端原样发送 ICRS 十进制度坐标 targ_ra、targ_dec，epoch 仍为 2000.0，表示位置参考历元。报文没有单独的参考系字段，联调时须核对接收端的坐标约定。targ_id 是同一组 ICRS 坐标对应的 HEALPix RING 像元，nside 默认为 1024，须与台站一致。像元不具有需求唯一性。显式 category 优先，缺省普通任务用 private，后随任务用 ToO，降级仍保留来源。在接入科学数据权限管理前，请上游显式指定正确类别。原生任务编号由台站生成，跨 cJSON 的数值要核验往返精度。天气保留名沿用原生拼写 `bad wearther`，不能当目标名使用。
 
 按派发号查询时，alert_response_s 为响应秒数。L0 响应耗时取 tasks.dispatched_at 减去原始 alert_received_at。仅在两者均存在且台站时钟同步时统计。中断受理、开始曝光与实际下发是三个不同时间点。当前测试验证消息交互，不能替代原生设备计时。

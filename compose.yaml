@@ -1,0 +1,61 @@
+name: ocs-scheduler
+x-base: &base
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: {max-size: "8m", max-file: "3"}
+services:
+  db:
+    <<: *base
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ocs
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    networks: [data]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD","pg_isready","-U","ocs"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+  scheduler:
+    <<: *base
+    image: ocs-sim:v2
+    pull_policy: never
+    build: .
+    command: ["sh","-ec","ocs-scheduler init && exec ocs-scheduler serve --host 0.0.0.0"]
+    environment:
+      OCS_DSN: postgresql://ocs:${POSTGRES_PASSWORD:?}@db/ocs
+      AAOS_KEY: ${AAOS_KEY:?}
+    networks: [data,station]
+    volumes: [scheduler-state:/state, "./config:/app/config:ro"]
+    depends_on:
+      db: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD","python","-c","import socket,os,psycopg2; psycopg2.connect(os.environ['OCS_DSN'], connect_timeout=2).close(); s=socket.create_connection(('localhost',9100),2); s.sendall(b'\\x00\\x00\\x00\\x02{}');s.close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+  aaos-simulator:
+    <<: *base
+    image: ocs-sim:v2
+    pull_policy: never
+    command: ["ocs-scheduler","simulate","--host","scheduler"]
+    networks: [station]
+    environment:
+      AAOS_KEY: ${AAOS_KEY:?}
+    volumes: [simulator-state:/state, "./config:/app/config:ro"]
+    depends_on:
+      scheduler: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD","python","-c","import os,time; assert time.time()-os.stat('/tmp/online').st_mtime<30"]
+      interval: 10s
+      timeout: 3s
+      retries: 4
+networks:
+  data: {internal: true}
+  station: {internal: true}
+volumes:
+  pgdata:
+  simulator-state:
+  scheduler-state:

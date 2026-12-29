@@ -1,4 +1,4 @@
-"""One native-endian uint32 length and a UTF-8 JSON object per connection."""
+"""TCP v1: big-endian uint32 byte length and UTF-8 JSON."""
 
 import json
 import struct
@@ -9,8 +9,8 @@ from pydantic import Field
 from ..models import Conditions, Identifier, Model, TaskResult, Timestamp
 from .siu import encode
 
-HEADER = struct.Struct("=I")
-MAX_FRAME = 4096
+HEADER = struct.Struct("!I")
+MAX_FRAME = 65536
 
 
 def read_exact(sock, n):
@@ -27,17 +27,15 @@ def receive(sock):
     (n,) = HEADER.unpack(read_exact(sock, HEADER.size))
     if not 1 <= n <= MAX_FRAME:
         raise ValueError("invalid packet length")
-    raw = read_exact(sock, n).removesuffix(b"\0")
+    raw = read_exact(sock, n)
     obj = json.loads(raw.decode("utf-8"))
     if not isinstance(obj, dict):
         raise TypeError("object required")
     return obj
 
 
-def send(sock, msg, *, response=True):
+def send(sock, msg):
     raw = json.dumps(msg, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
-    if response:
-        raw += b"\0"
     if len(raw) > MAX_FRAME:
         raise ValueError("payload too large")
     sock.sendall(HEADER.pack(len(raw)) + raw)
@@ -104,6 +102,6 @@ def handle(scheduler, msg):
         request = scheduler.resolve(msg.get("request"))
         scheduler.submit([request])
         return {"ack": request.request_id, **scheduler.control()}
-    if op == "conditions" and scheduler.site.station_socket:
+    if op == "conditions" and scheduler.station:
         return {"ack": op, **scheduler.control()}
     return {"ack": op}

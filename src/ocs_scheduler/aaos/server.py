@@ -1,59 +1,75 @@
-"""Local trusted adapter. Place the socket inside a private station directory."""
+"""Single authenticated station, no reverse listener."""
 
+import hmac
 import logging
-import os
 import socketserver
-import time
-from pathlib import Path
-
-import psycopg2
+from copy import copy
+from threading import Lock
+from uuid import uuid4
 
 from .protocol import handle, receive, send
+from .session import Session
+from .station import adapter
 
-logger = logging.getLogger(__name__)
+log = logging.getLogger(__name__)
 
 
 class Handler(socketserver.BaseRequestHandler):
     def handle(self):
+        server = self.server
         sock = self.request
         sock.settimeout(5)
         try:
-            msg = receive(sock)
-            answer = handle(self.server.scheduler, msg)
-        except (ValueError, TypeError, RecursionError, OverflowError):
-            answer = {"error": "invalid or conflicting request"}
-        except psycopg2.Error as exc:
-            logger.error("database operation failed (%s)", exc.pgcode)
-            answer = {"error": "database unavailable or conflicting record"}
-        except OSError:
-            return
-        try:
-            send(sock, answer)
-        except OSError:
-            logger.warning("reply lost, keeping any active reservation")
+            hello = receive(sock)
+            if (
+                hello.get("v") != 1
+                or hello.get("kind") != "hello"
+                or hello.get("tel_id") != server.scheduler.site.tel_id
+                or not hmac.compare_digest(hello.get("key", ""), server.key)
+            ):
+                return
+            clock = server.scheduler.clock
+            if hasattr(clock, "config") and hello.get("run") != clock.config["run"]:
+                return
+            with server.slot:
+                if server.peer:
+                    server.peer.retire()
+                scheduler = copy(server.scheduler)
+                clock = scheduler.clock
+                anchor = clock.sync() if hasattr(clock, "sync") else None
+                send(
+                    sock,
+                    {
+                        "kind": "welcome",
+                        "v": 1,
+                        "session": uuid4().hex,
+                        "anchor": anchor,
+                        "utc": clock().isoformat(),
+                    },
+                )
+                peer = Session(sock, lambda body: handle(scheduler, body), autostart=False)
+                scheduler.station = adapter(peer, scheduler.site.tel_id)
+                server.peer = peer
+                peer.start()
+                log.info("station connected tel=%s", scheduler.site.tel_id)
+            peer.closed.wait()
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            log.warning("handshake failed")
 
 
-class Server(socketserver.ThreadingUnixStreamServer):
-    def __init__(self, path, scheduler):
-        self.scheduler = scheduler
-        self.next_refresh = 0
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if self.path.parent.stat().st_mode & 0o077:
-            raise ValueError("use a private socket directory (0700)")
-        super().__init__(str(path), Handler)
-        os.chmod(self.path, 0o600)
-        self.inode = self.path.lstat().st_ino
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
 
-    def service_actions(self):
-        if time.monotonic() >= self.next_refresh:
-            self.next_refresh = time.monotonic() + 60
-            try:
-                self.scheduler.maintain()
-            except psycopg2.Error:
-                logger.exception("could not refresh observing night")
+    def __init__(self, address, scheduler, key):
+        if not key:
+            raise ValueError("AAOS_KEY required")
+        self.scheduler, self.key = scheduler, key
+        self.slot = Lock()
+        self.peer = None
+        super().__init__(address, Handler)
 
     def server_close(self):
+        if self.peer:
+            self.peer.close()
         super().server_close()
-        if hasattr(self, "inode") and self.path.exists() and self.path.lstat().st_ino == self.inode:
-            self.path.unlink()

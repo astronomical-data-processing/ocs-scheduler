@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!pyproject.toml
+!src/**
+!config/**
+!examples/requests.json
+**/__pycache__

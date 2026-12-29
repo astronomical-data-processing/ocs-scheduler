@@ -1,0 +1,5 @@
+run: night-01
+start: "2026-12-14T14:00:00Z"
+rate: 60
+duration_s: 36000
+alert_after_s: 130

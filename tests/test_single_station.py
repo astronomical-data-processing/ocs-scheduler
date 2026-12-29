@@ -1,13 +1,9 @@
-import socket
-import tempfile
-from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
-from pathlib import Path
 
 import pytest
 from test_database import result
 
-from ocs_scheduler.aaos.protocol import handle, receive, send
+from ocs_scheduler.aaos.protocol import handle
 from ocs_scheduler.aaos.siu import encode
 from ocs_scheduler.algorithm.selector import select_next
 from ocs_scheduler.astronomy.visibility import visible
@@ -29,11 +25,11 @@ def pending(req, **fields):
 def test_aaos_fields(item, site):
     import astropy.units as u
     from astropy_healpix import HEALPix
-    assert (target["targ_ra"], target["targ_dec"]) == (item.request.ra, item.request.dec)
 
     msg = encode(Task(dispatch_id="D1", item=item), site)
     target = msg["TARGET-INFO"]
     assert target["epoch"] == 2000 and target["nside"] == 1024
+    assert (target["targ_ra"], target["targ_dec"]) == (item.request.ra, item.request.dec)
     hp = HEALPix(nside=1024, order="ring")
     assert target["targ_id"] == hp.lonlat_to_healpix(
         item.request.ra * u.deg, item.request.dec * u.deg
@@ -210,51 +206,33 @@ def test_adapter_exchange(scheduler, req, now):
             },
         )
 
-    with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as server:
-        path = str(Path(tmp) / "station")
-        server.bind(path)
-        server.listen(2)
-        server.settimeout(5)
-        s = Scheduler(
-            scheduler.site.model_copy(update={"station_socket": path}),
-            scheduler.db,
-            scheduler.clock,
-        )
-        assert "TARGET-INFO" not in incoming("request")
+    seen = []
 
-        def station():
-            for op in ["etc", "control", "query"]:
-                client, _ = server.accept()
-                with client:
-                    msg = receive(client)
-                    assert msg["GENERAL-INFO"]["operate"] == op
-                    if op == "etc":
-                        send(client, {"exptime": 60, "nframes": 5})
-                    elif op == "control":
-                        assert msg["command"]["action"] == "INTERRUPT"
-                        send(client, {"accepted": True, "command_id": msg["command"]["command_id"]})
-                    else:
-                        send(
-                            client,
-                            {
-                                "dispatch_id": msg["dispatch_id"],
-                                "result": result(first, now).model_dump(mode="json"),
-                            },
-                        )
+    def station(op, **msg):
+        seen.append(op)
+        if op == "etc":
+            return {"exptime": 60, "nframes": 5}
+        if op == "control":
+            assert msg["command"]["action"] == "INTERRUPT"
+            return {"accepted": True, "command_id": msg["command"]["command_id"]}
+        return {
+            "dispatch_id": msg["dispatch_id"],
+            "result": result(first, now).model_dump(mode="json"),
+        }
 
-        with ThreadPoolExecutor(1) as pool:
-            future = pool.submit(station)
-            raw = req.model_dump(mode="json", exclude={"exptime", "nframes"}) | {"mag_lim": 18}
-            incoming("push", request=raw)
-            first = s.get_next_task("r")
-            reply = incoming(
-                "push", request=req.model_dump(mode="json") | {"request_id": "L", "level": "L0"}
-            )
-            assert reply["control"]["accepted"]
-            assert s.query()["active"] is not None
-            s.reconcile(first.dispatch_id)
-            future.result()
-            assert s.query()["active"] is None
+    s = Scheduler(scheduler.site, scheduler.db, scheduler.clock, station)
+    assert "TARGET-INFO" not in incoming("request")
+    raw = req.model_dump(mode="json", exclude={"exptime", "nframes"}) | {"mag_lim": 18}
+    incoming("push", request=raw)
+    first = s.get_next_task("r")
+    reply = incoming(
+        "push", request=req.model_dump(mode="json") | {"request_id": "L", "level": "L0"}
+    )
+    assert reply["control"]["accepted"]
+    assert s.query()["active"] is not None
+    s.reconcile(first.dispatch_id)
+    assert seen == ["etc", "control", "query"]
+    assert s.query()["active"] is None
 
 
 def test_receipts_and_l0_timing(scheduler, req, now):

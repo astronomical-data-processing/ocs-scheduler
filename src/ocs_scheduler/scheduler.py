@@ -1,6 +1,5 @@
 from datetime import UTC, datetime
 
-from .aaos.station import call
 from .algorithm.constraints import eligible, unavailable
 from .algorithm.planner import prepare_night
 from .algorithm.selector import select_next, wait
@@ -22,12 +21,18 @@ def utc_now():
 
 
 class Scheduler:
-    def __init__(self, site: Site, db: Database, clock=utc_now):
+    def __init__(self, site: Site, db: Database, clock=utc_now, station=None):
+        self.station = station
         if db.tel_id != site.tel_id:
             raise ValueError("site mismatch")
         self.site = site
         self.db = db
         self.clock = clock
+
+    def call(self, operation, **fields):
+        if not self.station:
+            raise ValueError("no online station")
+        return self.station(operation, **fields)
 
     def resolve(self, raw):
         if not isinstance(raw, dict):
@@ -36,7 +41,7 @@ class Scheduler:
             proposal = ObservationRequest.model_validate(
                 raw | {"exptime": 1, "nframes": raw.get("nframes") or 1}
             )
-            reply = call(self.site, "etc", request=raw)
+            reply = self.call("etc", request=raw)
             if not {"exptime", "nframes"} <= reply.keys():
                 raise ValueError("missing ETC solution")
             plan = ObservationRequest.model_validate(
@@ -133,7 +138,7 @@ class Scheduler:
         record = self.lookup(dispatch_id)
         if not record:
             raise ValueError("unknown dispatch")
-        reply = call(self.site, "query", dispatch_id=dispatch_id)
+        reply = self.call("query", dispatch_id=dispatch_id)
         if reply.get("dispatch_id") != dispatch_id:
             raise ValueError("station dispatch mismatch")
         if reply.get("result") is not None:
@@ -150,11 +155,11 @@ class Scheduler:
     def control(self):
         response = self.query()
         command = response["advice"]
-        if command and self.site.station_socket:
+        if command and self.station:
             key = f"{command['action']}-{command.get('dispatch_id', 'idle')}-{command['qid']}"
             command["command_id"] = key
             try:
-                reply = call(self.site, "control", command=command)
+                reply = self.call("control", command=command)
                 if reply.get("command_id") != key or type(reply.get("accepted")) is not bool:
                     raise ValueError("unconfirmed control")
             except (ValueError, OSError):

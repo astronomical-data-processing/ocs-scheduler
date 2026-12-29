@@ -48,7 +48,6 @@ class Site(Model):
     nside: int = Field(default=1024, ge=1, le=8192)
     urgency_step_s: int = Field(default=600, gt=0)
     max_retries: int = Field(default=1, ge=0)
-    station_socket: str | None = None
 
     @model_validator(mode="after")
     def valid(self) -> Self:
