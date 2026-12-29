@@ -29,6 +29,7 @@ def pending(req, **fields):
 def test_aaos_fields(item, site):
     import astropy.units as u
     from astropy_healpix import HEALPix
+    assert (target["targ_ra"], target["targ_dec"]) == (item.request.ra, item.request.dec)
 
     msg = encode(Task(dispatch_id="D1", item=item), site)
     target = msg["TARGET-INFO"]

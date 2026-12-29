@@ -1,4 +1,4 @@
-"""Replay the 2 m example CSV. Each night has its own queue and synthetic telemetry."""
+"""Replay the 2 m example CSV with ICRS coordinates at epoch J2000.0. Each night has its own queue and synthetic telemetry."""
 
 import argparse
 import csv
@@ -36,7 +36,7 @@ def replay(plan, config, output, *, imaging_only=False, window_order=False):
     by_night = defaultdict(list)
     for qid, row in enumerate(rows, 1):
         if float(row["EPOCH"]) != 2000 or int(row["NSAMPLE"]) != 1:
-            raise ValueError("this example expects J2000 and one sample per row")
+            raise ValueError("this example expects EPOCH=2000.0 and one sample per row")
         start = datetime.combine(
             datetime.fromisoformat(row["OBS_DATE"]).date(), time(18), ZoneInfo(site.timezone)
         )

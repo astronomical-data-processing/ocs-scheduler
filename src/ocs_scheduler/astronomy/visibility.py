@@ -6,11 +6,12 @@ from math import ceil
 
 import numpy as np
 from astropy import units as u
-from astropy.coordinates import AltAz, EarthLocation, SkyCoord, get_body, get_sun
+from astropy.coordinates import AltAz, EarthLocation, get_body, get_sun
 from astropy.time import Time
 from astropy.utils import iers
 
 from ..models import ObservationRequest, Site
+from .pointing import icrs_target
 
 iers.conf.auto_download = False
 iers.conf.auto_max_age = None
@@ -32,9 +33,7 @@ def _sky(site: Site, times: tuple[datetime, ...], moon: bool):
 
 def visible_points(request: ObservationRequest, site: Site, times: tuple[datetime, ...]):
     frame, sun, moon = _sky(site, times, request.min_moon_sep > 0 or request.max_moon_phase < 1)
-    target = SkyCoord(
-        request.ra * u.deg, request.dec * u.deg, frame="fk5", equinox="J2000"
-    ).transform_to(frame)
+    target = icrs_target(request.ra, request.dec).transform_to(frame)
     ok = (
         (target.alt.deg >= request.min_alt)
         & (target.alt.deg <= site.max_alt)

@@ -73,8 +73,8 @@ class ObservationRequest(Model):
     mode: Literal["image", "spectral"] = "image"
     mag_lim: float | None = None
     target: str = Field(min_length=1, max_length=64)
-    ra: float = Field(ge=0, lt=360)
-    dec: float = Field(ge=-90, le=90)
+    ra: float = Field(ge=0, lt=360, description="ICRS right ascension in degrees")
+    dec: float = Field(ge=-90, le=90, description="ICRS declination in degrees")
     filter: Identifier
     exptime: float = Field(gt=0, le=7200)
     nframes: int = Field(gt=0, le=32767)

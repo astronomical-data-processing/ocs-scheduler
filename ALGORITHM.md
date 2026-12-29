@@ -46,4 +46,4 @@ python -m examples.month_replay optical_observation_plan_1month_v1.csv image.csv
 python -m examples.month_replay optical_observation_plan_1month_v1.csv window.csv --window-order
 ```
 
-脚本只适用于项目中的 J2000 单采样 CSV。按样表提供的模式、元件和太阳高度上限模拟设备能力。每行独立，按 OBS_DATE 分夜，当地 18 点至次日 8 点，云量为零，假设全部成功且无其他开销。无候选时 600 秒后再问。输出 qid 为不含表头的原始行号，start_utc 和 end_utc 表示包含准备与读出的模拟占用时段。最后一项实验使用一分钟网格预估最晚可开拍时间，按该时间重排同级输入，保留正式服务的调度实现。不能把离线排入率视为实际完成率。
+脚本只适用于项目中的 ICRS 单采样 CSV（位置参考历元 J2000.0）。按样表提供的模式、元件和太阳高度上限模拟设备能力。每行独立，按 OBS_DATE 分夜，当地 18 点至次日 8 点，云量为零，假设全部成功且无其他开销。无候选时 600 秒后再问。输出 qid 为不含表头的原始行号，start_utc 和 end_utc 表示包含准备与读出的模拟占用时段。最后一项实验使用一分钟网格预估最晚可开拍时间，按该时间重排同级输入，保留正式服务的调度实现。不能把离线排入率视为实际完成率。
