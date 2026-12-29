@@ -36,6 +36,17 @@ def main():
     if args.command in ("serve", "simulate"):
         logging.basicConfig(level=logging.INFO)
         args.state.mkdir(parents=True, exist_ok=True)
+        if os.getenv("OCS_LAB"):
+            if args.command == "simulate":
+                from .lab.device import run as simulate
+
+                return simulate(site, args)
+            from .lab.dispatch import Live
+
+            with Server(
+                (args.host, args.port), Live(site, os.environ["OCS_DSN"]), os.environ["AAOS_KEY"]
+            ) as server:
+                return server.serve_forever()
         clock = Clock(args.simulation, args.state / "clock.json")
         if args.command == "simulate":
             from .simulator import run

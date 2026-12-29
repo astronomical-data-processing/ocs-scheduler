@@ -4,6 +4,8 @@
 
 [独立运行算法](#独立运行算法) · [启动调度服务](#启动调度服务) · [AAOS 报文与接入说明](AAOS.md) · [算法接口与月度回放](ALGORITHM.md)
 
+> 当前四容器版请先阅读 [可视化控制台与部署](VISUALIZATION.md)。[望远镜监控](http://192.168.99.111:8080/telescope) · [调度器总览](http://192.168.99.111:8080/scheduler)
+
 ## 在 AAOS 中的位置
 
 | 参与方 | 负责什么 |
@@ -90,22 +92,7 @@ python examples/replay.py
 
 ## 启动调度服务
 
-首次在仓库根目录运行以下命令。已有 .env 时沿用原有密钥。镜像使用 Python 3.11，数据库使用 PostgreSQL 16。仅在 Docker 内网监听，主机无发布端口。
-
-```bash
-if [ ! -e .env ]; then
-  (umask 077
-   echo POSTGRES_PASSWORD=$(openssl rand -hex 24)
-   echo AAOS_KEY=$(openssl rand -hex 32)) > .env
-fi
-docker compose config -q
-docker compose up --build -d --wait
-docker compose logs -f aaos-simulator scheduler
-```
-
-[模拟配置](config/simulation.yaml) 默认从 UTC 2026-12-14 14:00 开始，以 60 倍运行 10 小时，在第 130 模拟秒注入可观测 L0。普通任务来自 examples/requests.json，模拟器按场景重设编号和窗口。将 alert_after_s 设为 null 可关闭注入。虚拟设备模拟准备、曝光和读出，仅记录帧数，不写 FITS。示例站点和安全条件只供模拟。
-
-看到 NIGHT COMPLETE 后本轮结束。三个容器保持运行。原卷重启会恢复同一轮，重新演示请按 [部署与验收](DEPLOYMENT.md) 使用独立项目。时钟由首次握手建立，两个容器位于同一主机，使用相同时间锚点和单调时钟。停机期间模拟时间仍前进。
+浏览器版采用四容器 Compose。构建前端、配置局域网访问和启动步骤见 [VISUALIZATION.md](VISUALIZATION.md)。以下说明适用于独立的旧版 TCP 样例，请勿将它与四容器模拟夜共用数据库或状态卷。
 
 手动运行时，调度器需要 OCS_DSN，双方需要相同的 AAOS_KEY。先运行 ocs-scheduler init，再分别启动下列命令。
 

@@ -6,5 +6,5 @@ RUN python -c 'import tomllib,subprocess; subprocess.check_call(["pip","install"
 COPY src src
 COPY config config
 COPY examples/requests.json examples/requests.json
-RUN pip install --no-deps . && mkdir /state && chown 10001 /state
+RUN pip install --no-deps . && mkdir /state /lab && chown 10001 /state /lab
 USER 10001

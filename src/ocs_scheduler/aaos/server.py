@@ -28,29 +28,36 @@ class Handler(socketserver.BaseRequestHandler):
                 or not hmac.compare_digest(hello.get("key", ""), server.key)
             ):
                 return
-            clock = server.scheduler.clock
+            clock = getattr(server.scheduler, "clock", None)
             if hasattr(clock, "config") and hello.get("run") != clock.config["run"]:
                 return
             with server.slot:
                 if server.peer:
                     server.peer.retire()
                 scheduler = copy(server.scheduler)
-                clock = scheduler.clock
-                anchor = clock.sync() if hasattr(clock, "sync") else None
-                send(
-                    sock,
-                    {
-                        "kind": "welcome",
-                        "v": 1,
-                        "session": uuid4().hex,
-                        "anchor": anchor,
-                        "utc": clock().isoformat(),
-                    },
-                )
-                peer = Session(sock, lambda body: handle(scheduler, body), autostart=False)
-                scheduler.station = adapter(peer, scheduler.site.tel_id)
-                server.peer = peer
-                peer.start()
+                if hasattr(scheduler, "session"):
+                    peer = Session(sock, scheduler.dispatch, autostart=False)
+                    scheduler.session(hello["run"], peer)
+                    send(sock, {"kind": "welcome", "v": 1, "session": uuid4().hex})
+                    server.peer = peer
+                    peer.start()
+                else:
+                    clock = scheduler.clock
+                    anchor = clock.sync() if hasattr(clock, "sync") else None
+                    send(
+                        sock,
+                        {
+                            "kind": "welcome",
+                            "v": 1,
+                            "session": uuid4().hex,
+                            "anchor": anchor,
+                            "utc": clock().isoformat(),
+                        },
+                    )
+                    peer = Session(sock, lambda body: handle(scheduler, body), autostart=False)
+                    scheduler.station = adapter(peer, scheduler.site.tel_id)
+                    server.peer = peer
+                    peer.start()
                 log.info("station connected tel=%s", scheduler.site.tel_id)
             peer.closed.wait()
         except (OSError, ValueError, TypeError, KeyError, RecursionError):

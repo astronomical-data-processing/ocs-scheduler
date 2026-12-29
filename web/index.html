@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>OCS · 观测控制台</title>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <svg
+          viewBox="0 0 44 44"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+        >
+          <circle cx="22" cy="22" r="13" />
+          <ellipse
+            cx="22"
+            cy="22"
+            rx="22"
+            ry="6"
+            transform="rotate(-38 22 22)"
+          />
+          <circle cx="32" cy="9" r="3" fill="currentColor" /></svg
+        >OCS
+      </div>
+      <nav><a href="/telescope">望远镜</a><a href="/scheduler">调度器</a></nav>
+      <span class="spacer"></span>
+      <div id="link"></div>
+      <div id="time"></div>
+      <button data-modal="new" class="accent">＋ 新建模拟夜</button>
+    </header>
+    <main>
+      <div class="heading">
+        <h1></h1>
+        <span id="subtitle"></span><span class="spacer"></span>
+        <div id="actions"></div>
+      </div>
+      <div id="workspace"></div>
+    </main>
+    <footer>
+      <div class="seg">
+        <button id="live">实时</button><button id="replay">回放</button>
+      </div>
+      <select id="runs" aria-label="历史场次"></select
+      ><button id="play"></button><span id="from"></span
+      ><input
+        id="seek"
+        aria-label="时间轴"
+        type="range"
+        step="0.1"
+        min="0"
+      /><span id="to"></span
+      ><select id="speed" aria-label="速度"></select
+      ><b id="mode"></b>
+    </footer>
+    <dialog id="panel">
+      <div class="bar">
+        <h2></h2>
+        <button id="close" aria-label="关闭">×</button>
+      </div>
+      <div id="content"></div>
+    </dialog>
+    <div id="notice"></div>
+    <script type="module" src="/main.js"></script>
+  </body>
+</html>

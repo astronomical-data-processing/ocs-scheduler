@@ -20,15 +20,16 @@ services:
       retries: 15
   scheduler:
     <<: *base
-    image: ocs-sim:v2
+    image: ocs-sim:v3
     pull_policy: never
     build: .
     command: ["sh","-ec","ocs-scheduler init && exec ocs-scheduler serve --host 0.0.0.0"]
     environment:
       OCS_DSN: postgresql://ocs:${POSTGRES_PASSWORD:?}@db/ocs
+      OCS_LAB: /lab
       AAOS_KEY: ${AAOS_KEY:?}
     networks: [data,station]
-    volumes: [scheduler-state:/state, "./config:/app/config:ro"]
+    volumes: [scheduler-state:/state, lab:/lab, "./config:/app/config:ro"]
     depends_on:
       db: {condition: service_healthy}
     healthcheck:
@@ -38,13 +39,14 @@ services:
       retries: 5
   aaos-simulator:
     <<: *base
-    image: ocs-sim:v2
+    image: ocs-sim:v3
     pull_policy: never
     command: ["ocs-scheduler","simulate","--host","scheduler"]
     networks: [station]
     environment:
+      OCS_LAB: /lab
       AAOS_KEY: ${AAOS_KEY:?}
-    volumes: [simulator-state:/state, "./config:/app/config:ro"]
+    volumes: [simulator-state:/state, lab:/lab, "./config:/app/config:ro"]
     depends_on:
       scheduler: {condition: service_healthy}
     healthcheck:
@@ -52,10 +54,27 @@ services:
       interval: 10s
       timeout: 3s
       retries: 4
+  web:
+    <<: *base
+    image: ocs-sim:v3
+    pull_policy: never
+    command: ["python","-m","ocs_scheduler.lab.web"]
+    volumes: [lab:/lab, "./config:/app/config:ro", "./web/dist:/app/public:ro"]
+    ports: ["${OCS_BIND:-127.0.0.1}:8080:8080"]
+    networks: [console]
+    depends_on:
+      scheduler: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://localhost:8080/scheduler',timeout=3)"]
+      interval: 10s
+      timeout: 4s
+      retries: 8
 networks:
+  console: {}
   data: {internal: true}
   station: {internal: true}
 volumes:
+  lab:
   pgdata:
   simulator-state:
   scheduler-state:

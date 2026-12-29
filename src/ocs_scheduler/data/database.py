@@ -270,8 +270,10 @@ class Repository:
             return False
         return read_task(row["snapshot"])
 
-    def dispatch(self, item, inquiry, ctx, reason):
-        latest = item.request.deadline - duration(item, ctx.site) if item.request.end else None
+    def dispatch(self, item, inquiry, ctx, reason, *, span=None):
+        latest = (
+            item.request.deadline - (span or duration(item, ctx.site)) if item.request.end else None
+        )
         task = Task(dispatch_id=uuid4().hex, item=item, latest_start=latest, site=ctx.site)
         self.cur.execute(
             """UPDATE ocs.queue_items SET status='running'

@@ -1,12 +1,14 @@
+> 当前 v3 四容器系统使用 [可视化部署说明](VISUALIZATION.md)。以下为旧版 v2 的归档操作，仅适用于 releases/v2。
+
 # home-server 模拟观测环境
 
-工作目录为 /opt/ocs-scheduler/current，指向 releases/v2。应用镜像为 ocs-sim:v2，数据库为 postgres:16-alpine。两个独立的 Docker 内部网络将虚拟站和数据库隔开。密钥存放在 /opt/ocs-scheduler/.env，发布目录以符号链接引用，禁止提交或复制到镜像。
+工作目录为 /opt/ocs-scheduler/releases/v2。应用镜像为 ocs-sim:v2，数据库为 postgres:16-alpine。两个独立的 Docker 内部网络将虚拟站和数据库隔开。密钥存放在 /opt/ocs-scheduler/.env，发布目录以符号链接引用，禁止提交或复制到镜像。
 
 ## 查看与启停
 
 ```bash
 ssh home-server
-cd /opt/ocs-scheduler/current
+cd /opt/ocs-scheduler/releases/v2
 ./ops/status.sh
 docker compose logs -f aaos-simulator scheduler
 ```
@@ -23,7 +25,7 @@ docker compose logs -f aaos-simulator scheduler
 默认场景持续约 10 分钟，结束后保持连接等待。重新启动同一项目不会重放。需要从头演示时，为新一轮指定独立的 Compose 项目名。以下命令保留原轮次和数据，任一时刻仅运行一套三容器。
 
 ```bash
-cd /opt/ocs-scheduler/current
+cd /opt/ocs-scheduler/releases/v2
 docker compose stop
 export COMPOSE_PROJECT_NAME=ocs-replay-$(date +%Y%m%d%H%M%S)
 echo "$COMPOSE_PROJECT_NAME"
