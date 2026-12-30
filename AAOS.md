@@ -1,8 +1,33 @@
 # AAOS 接入说明
 
-## 可视化场次扩展
+## 四容器版的定时轮询
 
-配置 OCS_LAB 时，握手仍使用台站配置的 tel_id，并携带当前 run。服务端为本轮选择虚拟 tel_id，后续业务消息使用该编号。welcome 返回 session，时钟由同主机共享卷提供。request 携带 pose（方位、高度），TASK 回复包含 record。模拟告警使用 alert 消息，携带来源、目标、姿态。此模式只用于虚拟台站。详见 [控制台说明](VISUALIZATION.md)。
+启用 `OCS_LAB` 时，hello 携带台站编号和 run，后续使用该场次的虚拟 tel_id。单条双向 TCP 连接沿用 v1 长度帧、会话关联和心跳。业务调度仅由 AAOS 的 `poll` 触发。ToO 由上游写入数据库。以下示例为开夜后第 60 秒的空闲请求体，时间戳为 UTC，next_poll 是相对于开夜的模拟秒数。
+
+```json
+{
+  "GENERAL-INFO": {"operate": "poll", "request_id": "poll-001"},
+  "TELESCOPE-INFO": {"tel_id": 123456},
+  "pose": [180, 45], "next_pose": [180, 45], "next_poll": 120,
+  "conditions": {"observed_at": "2026-12-14T12:01:00Z", "safe": true, "automatic": true, "idle": true, "cloud_pct": 5},
+  "current": null, "receipt": null, "result": null, "closing": false
+}
+```
+
+运行期间 current 携带 dispatch_id、目标 id、已读出 frames 和预计结束秒数 end。receipt 携带 dispatch_id、task_id 和 dispatched_at。正常结束或终止后 current 为空，result 携带终态、实际帧数和释放状态。结果与领取请求合并发送，收到匹配 event_id 的 ack 后才清除本地回报。回复丢失时沿用原 request_id 重试。
+
+| OCS.action | 含义 |
+| --- | --- |
+| TASK | 已占用采样，按 record 执行。 |
+| WAIT | 等待下次轮询，reason 给出原因。 |
+| CONTINUE | 保持当前观测，本地安全联锁始终有效。 |
+| L0_AVAILABLE | target 预计在 at 时可执行，AAOS 自主判断是否中断。 |
+
+正常任务结束和告警都不触发额外请求。手动封存或到达观测夜终点时，有未结结果则执行收尾结算，禁止派发新任务。新旧服务端和模拟器需配套升级。
+
+## 独立旧版协议与样例
+
+下面的分步 request、conditions、bind、sent、result 与反向控制适用于未启用 OCS_LAB 的旧版独立服务。
 
 ## TCP v1 与虚拟台站
 

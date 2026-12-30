@@ -95,9 +95,7 @@ def inspect(cfg, r, t, pose, cloud):
     m = slew(grid, t, pose, r)
     span = m["slew"] + SETTLE + r["nframes"] * (r["exptime"] + cfg["readout"])
     latest = min(r["end"] - span, r.get("limit", r["end"]) if r.get("limit", -1) >= t else r["end"])
-    rank = min(
-        max(0, r["priority"] - r.get("bonus", 0)), max(0, int((latest - t) // cfg["urgency"]))
-    )
+    peak_air = 1.0
     why = ""
     if t < r["start"]:
         why = "窗口未开"
@@ -122,11 +120,14 @@ def inspect(cfg, r, t, pose, cloud):
                 radians(r["moon"])
             ):
                 why = "月距不足"
+            if not why:
+                peak_air = max(peak_air, 1 / max(1e-9, sin(radians(alt))))
             if why:
                 break
     return {
         "id": r["id"],
-        "rank": rank,
+        "rank": r.get("order"),
+        "airmass": peak_air,
         "latest": latest,
         "slew": m["slew"],
         "span": span,
@@ -143,13 +144,6 @@ def choose(cfg, items, t, pose, cloud=5):
             rows[r["id"]] = inspect(cfg, r, t, pose, cloud)
         return rows[r["id"]]
 
-    def ordered(r):
-        a = measure(r)
-        base = (r.get("order", 10**9), r.get("qid", 0))
-        if cfg["policy"] == "fifo":
-            return base
-        return (a["rank"], a["latest"], a["slew"], *base)
-
     for level in ("L0", "L1"):
         for r in items:
             if r["level"] == level and not measure(r)["why"]:
@@ -158,13 +152,18 @@ def choose(cfg, items, t, pose, cloud=5):
         [r for r in items if r["level"] == "L2" and not measure(r)["why"]],
         key=lambda r: (r["end"], r["priority"], r.get("qid", 0)),
     )
-    for r in sorted((r for r in items if r["level"] == "normal"), key=ordered):
+    pool = []
+    normal = sorted(
+        (r for r in items if r["level"] == "normal"), key=lambda r: r.get("order", 10**9)
+    )
+    for r in normal:
         a = measure(r)
         if a["why"]:
             continue
         end = t + a["span"]
         last = r
         for limited in timed:
+            end = poll_time(cfg, end)
             nxt = inspect(cfg, limited, end, point(sky(cfg["sky"], end), last), cloud)
             end += nxt["span"]
             if nxt["why"] or end >= limited["end"]:
@@ -172,24 +171,46 @@ def choose(cfg, items, t, pose, cloud=5):
                 break
             last = limited
         else:
-            return r, rows, cfg["policy"]
+            pool.append(r)
+            if len(pool) >= cfg.get("candidates", 10):
+                break
+    if pool:
+        weights = cfg.get(
+            "weights", {"order": 0.35, "slew": 0.25, "urgency": 0.25, "quality": 0.15}
+        )
+        for i, r in enumerate(pool):
+            a = rows[r["id"]]
+            factors = {
+                "order": 1 - i / max(1, cfg.get("candidates", 10) - 1),
+                "slew": max(0, 1 - a["slew"] / 40),
+                "urgency": 1 / (1 + max(0, a["latest"] - t) / cfg["urgency"]),
+                "quality": 1 / a["airmass"],
+            }
+            a.update(factors=factors, score=sum(weights[k] * v for k, v in factors.items()))
+        return max(pool, key=lambda r: rows[r["id"]]["score"]), rows, "weighted"
     if timed:
         return timed[0], rows, "L2"
     return None, rows, "无可执行任务"
 
 
+def poll_time(cfg, t):
+    interval = cfg.get("poll_s", 60)
+    return ceil(t / interval) * interval
+
+
 def project(cfg, items, t, pose, cloud=5):
+    t = poll_time(cfg, t)
     pending = list(items)
     blocks = []
     while pending and t < cfg["duration"]:
         pending = [r for r in pending if r["end"] > t]
         r, rows, _ = choose(cfg, pending, t, pose, cloud)
         if r is None:
-            t = min([t + 300] + [a["start"] for a in pending if a["start"] > t])
+            t += cfg.get("poll_s", 60)
             continue
         end = t + rows[r["id"]]["span"]
         blocks.append({"id": r["id"], "start": t, "end": end, "level": r["level"]})
         pose = point(sky(cfg["sky"], end), r)
         pending.remove(r)
-        t = end
+        t = poll_time(cfg, end)
     return blocks

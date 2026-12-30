@@ -36,6 +36,7 @@ const pair = (a, b) =>
 const degree = (x) => x.toFixed(2) + "°";
 const percentage = (x) => Math.max(0, Math.min(100, x * 100));
 const names = {
+  weighted: "普通源加权评分",
   priority: "优先级与时间窗",
   fifo: "初排顺序",
   L0: "L0 紧急抢占",
@@ -74,15 +75,28 @@ el("workspace").innerHTML = scope
       "decision",
       '<button data-modal="decision">决策详情 ↗</button>',
     ) +
-    '</div><div class="pair bottom">' +
+    '</div><div class="pair">' +
     panel(
-      "任务队列",
+      "上游原始列表",
       "queue",
       '<select id="filter" aria-label="队列筛选">' +
-        ["全部", "普通", "L0", "L1", "L2", "不可观测", "已完成"]
+        ["普通", "全部", "L0", "L1", "L2", "不可观测", "已完成"]
           .map((k) => "<option>" + k + "</option>")
           .join("") +
         "</select>",
+      "scroll",
+    ) +
+    panel(
+      "普通源候选评分",
+      "scores",
+      '<span class="label" id="pool"></span>',
+      "scroll",
+    ) +
+    '</div><div class="pair">' +
+    panel(
+      "AAOS 轮询记录",
+      "polls",
+      '<span id="cycle" class="label"></span>',
       "scroll",
     ) +
     panel("实时事件流", "feed", "", "") +
@@ -299,16 +313,18 @@ function snapshot(t) {
     failed,
     items,
     decision: last("decision"),
+    polls: by("poll"),
     faults: cmd?.faults || [],
     cloud: cmd?.cloud ?? 5,
     online: last("link")?.online,
     pose: finished.at(-1)?.pose || [180, 45],
-    forecast: last("forecast")?.blocks || cfg.plan,
+    forecast: last("forecast")?.blocks || [],
   };
   drawStatic();
 }
 const eventName = (e) =>
   ({
+    poll: "轮询 · " + e.action,
     archive: "本场已封存",
     start: "模拟夜开始",
     end: "本轮观测结束",
@@ -332,7 +348,7 @@ function rowInfo(d) {
     n = a.filter((v) => !v.why).length;
   return (
     '<div class="compare">' +
-    kv("候选任务", d.rows.length) +
+    kv("待选任务", d.rows.length) +
     kv("已评估", a.length) +
     kv("通过检查", n) +
     "</div>" +
@@ -344,30 +360,14 @@ function rowInfo(d) {
   );
 }
 function table(d, all = false) {
+  const completed = new Map(s.finished.map((e) => [e.id, e.result]));
   const filter = all ? "全部" : el("filter").value;
   const list = all
     ? [...d.rows]
     : s.items.map((r) => d?.rows.find((x) => x.id === r.id) || r);
-  const score = (r) => {
-    let a = d?.details[r.id];
-    return r.id === d?.pick
-      ? -100
-      : !all && s.done.has(r.id)
-        ? 2000
-        : !a
-          ? 1500
-          : a.why
-            ? 1000
-            : ({ L0: -60, L1: -40, L2: 100 }[r.level] ?? a.rank);
-  };
-  list.sort(
-    (a, b) =>
-      score(a) - score(b) ||
-      d?.details[a.id]?.latest - d?.details[b.id]?.latest ||
-      d?.details[a.id]?.slew - d?.details[b.id]?.slew,
-  );
+  list.sort((a, b) => (a.order ?? Infinity) - (b.order ?? Infinity));
   return (
-    "<table><thead><tr><th>目标</th><th>等级</th><th>优先级</th><th>最晚开始</th><th>转向</th><th>耗时</th><th>判断</th></tr></thead><tbody>" +
+    "<table><thead><tr><th>目标</th><th>等级</th><th>上游排名</th><th>最晚开始</th><th>转向</th><th>耗时</th><th>判断</th></tr></thead><tbody>" +
     list
       .map((r) => {
         const a = d?.details[r.id],
@@ -390,11 +390,13 @@ function table(d, all = false) {
                 ? "已完成"
                 : !all && s.job?.r.id === r.id
                   ? "执行中"
-                  : r.id === d?.pick
-                    ? "选中"
-                    : !a
-                      ? "未评估"
-                      : a.why || "候选";
+                  : !all && completed.has(r.id)
+                    ? "待续拍"
+                    : r.id === d?.pick
+                      ? "选中"
+                      : !a
+                        ? "未评估"
+                        : a.why || "候选";
         return (
           '<tr data-id="' +
           r.id +
@@ -403,9 +405,7 @@ function table(d, all = false) {
           "</td><td>" +
           tag(r.level) +
           "</td><td>" +
-          r.priority +
-          " → " +
-          (a?.rank ?? "—") +
+          (r.level === "normal" ? (r.order ?? "—") : "—") +
           "</td><td>" +
           (a ? fmt(a.latest) : "—") +
           "</td><td>" +
@@ -413,12 +413,60 @@ function table(d, all = false) {
           "</td><td>" +
           (a ? Math.ceil(a.span) + "s" : "—") +
           '</td><td class="' +
-          (score(r) < 0 ? "green" : "muted") +
+          (r.id === d?.pick ? "green" : "muted") +
           '">' +
           why +
           "</td></tr>"
         );
       })
+      .join("") +
+    "</tbody></table>"
+  );
+}
+function scores(d) {
+  const rows = Object.values(d?.details ?? {})
+    .filter((a) => a.factors)
+    .sort((a, b) => b.score - a.score);
+  if (!rows.length)
+    return '<div class="pad muted">本次没有普通源参与评分</div>';
+  const keys = ["order", "slew", "urgency", "quality"];
+  return (
+    "<table><thead><tr><th>目标</th><th>序号</th>" +
+    ["排名", "转向", "紧迫", "质量"]
+      .map(
+        (name, i) =>
+          "<th>" +
+          name +
+          " " +
+          Math.round(cfg.weights[keys[i]] * 100) +
+          "%</th>",
+      )
+      .join("") +
+    "<th>总分</th></tr></thead><tbody>" +
+    rows
+      .map(
+        (a) =>
+          '<tr data-id="' +
+          a.id +
+          '" class="' +
+          (a.id === d.pick ? "green" : "") +
+          '"><td>' +
+          a.id +
+          "</td><td>" +
+          a.rank +
+          "</td>" +
+          keys
+            .map(
+              (k) =>
+                "<td>" +
+                (a.factors[k] * cfg.weights[k] * 100).toFixed(1) +
+                "</td>",
+            )
+            .join("") +
+          "<td><b>" +
+          (a.score * 100).toFixed(2) +
+          "</b></td></tr>",
+      )
       .join("") +
     "</tbody></table>"
   );
@@ -516,10 +564,37 @@ function drawStatic() {
       .map((a) => "<span>" + a + "</span>")
       .join("") +
     "</div>" +
-    track("日间初排", cfg.plan, 0.68) +
     track("实际执行", actual, 1) +
     track("实时预测", s.forecast, 0.48);
   el("queue").innerHTML = table(d);
+  el("scores").innerHTML = scores(d);
+  el("pool").textContent = cfg.candidates
+    ? "TOP " + cfg.candidates + " · 加权分 / 100"
+    : "历史场次";
+  el("cycle").textContent = cfg.poll_s ? "每 " + cfg.poll_s + " 模拟秒" : "";
+  el("polls").innerHTML =
+    "<table><thead><tr><th>模拟时间</th><th>当前目标</th><th>云量</th><th>回报</th><th>调度回复</th></tr></thead><tbody>" +
+    s.polls
+      .slice()
+      .reverse()
+      .map(
+        (e) =>
+          "<tr><td>" +
+          fmt(e.t) +
+          "</td><td>" +
+          (e.current?.id ?? "空闲") +
+          "</td><td>" +
+          e.cloud +
+          "%</td><td>" +
+          (e.ack ? "已结算" : "—") +
+          "</td><td>" +
+          e.action +
+          " " +
+          (e.target ?? "") +
+          "</td></tr>",
+      )
+      .join("") +
+    "</tbody></table>";
 }
 if (!scope)
   el("filter").onchange = () => (el("queue").innerHTML = table(s.decision));
@@ -560,12 +635,15 @@ function render() {
   const elapsed = j ? t - j.start : 0,
     ex = j ? elapsed - j.motion.slew - j.motion.settle : 0,
     step = r ? r.exptime + cfg.readout : 1;
+  const upcoming = s.polls.at(-1)?.next_poll;
   const stage = off
     ? "安全停机"
     : !j
       ? t >= cfg.duration
         ? "本轮结束"
-        : "等待派发"
+        : upcoming && upcoming > t
+          ? "等待轮询 · " + Math.ceil(upcoming - t) + " s"
+          : "等待派发"
       : elapsed < j.motion.slew
         ? "正在转向"
         : ex < 0
@@ -649,7 +727,7 @@ function showTarget(id) {
       kv("高度角", degree(h)) +
       kv("观测窗口", fmt(r.start) + " – " + fmt(r.end)) +
       kv("曝光", r.nframes + " × " + r.exptime + "s") +
-      kv("优先级", r.priority) +
+      kv("上游排名", r.order ?? "—") +
       kv("滤光片", r.filter) +
       "</div><p>最近决策 · " +
       (s.done.has(id)
@@ -689,7 +767,9 @@ function decision(d) {
       Object.entries(counts)
         .map(([k, n]) => k + " " + n)
         .join("　") +
-      '</p><p>普通任务依次比较有效优先级、最晚开始、转向耗时和初排次序。未评估表示选源提前结束。</p><div class="scroll">' +
+      '</p><p>普通源按上游顺序收集可观测候选。分项已乘权重，总分相同优先原序。</p><div class="scroll">' +
+      scores(d) +
+      '</div><div class="scroll">' +
       table(d, true) +
       "</div>",
     true,
@@ -758,6 +838,14 @@ function form(op) {
           field("hours", "时长（小时）", 10, 1, 16) +
           field("count", "随机目标数量", 100, 1, 300) +
           "</div>" +
+          field(
+            "batch",
+            "数据库批次 ID（留空使用随机目标）",
+            "",
+            null,
+            null,
+            "text",
+          ) +
           field("rate", "模拟倍率", 10, 1, 120) +
           '<h3>每模拟小时平均告警次数</h3><div class="compare">' +
           ["L0", "L1", "L2"]

@@ -41,11 +41,15 @@ def main():
                 from .lab.device import run as simulate
 
                 return simulate(site, args)
+            from threading import Thread
+
             from .lab.dispatch import Live
+            from .lab.upstream import produce
 
             with Server(
                 (args.host, args.port), Live(site, os.environ["OCS_DSN"]), os.environ["AAOS_KEY"]
             ) as server:
+                Thread(target=produce, args=(os.environ["OCS_DSN"], site), daemon=True).start()
                 return server.serve_forever()
         clock = Clock(args.simulation, args.state / "clock.json")
         if args.command == "simulate":

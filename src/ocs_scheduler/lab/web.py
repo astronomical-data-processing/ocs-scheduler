@@ -42,17 +42,41 @@ def start(data):
         "duration": limit(data, "hours", 1, 16) * 3600,
         "readout": site.readout_s,
         "urgency": site.urgency_step_s,
-        "policy": site.policy,
         "sun": site.max_sun_alt,
         "maxAlt": site.max_alt,
         "lat": site.lat,
         "lon": site.lon,
         "rates": [limit(data, k, 0, 12) for k in ("L0", "L1", "L2")],
     }
-    rng = random.Random(cfg["seed"])
-    cfg["items"] = [target(cfg, rng, i + 1) for i in range(int(limit(data, "count", 1, 300)))]
+    rt = yaml.safe_load(Path("config/realtime.yaml").read_text())
+    cfg.update(rt, batch=data.get("batch", "").strip(), count=int(limit(data, "count", 1, 300)))
+    if (
+        type(cfg["poll_s"]) is not int
+        or not 1 <= cfg["poll_s"] <= 3600
+        or type(cfg["candidates"]) is not int
+        or cfg["candidates"] < 1
+    ):
+        raise ValueError("轮询周期或候选数量无效")
+    w = cfg["weights"]
+    if (
+        set(w) != {"order", "slew", "urgency", "quality"}
+        or not all(0 <= v <= 1 for v in w.values())
+        or abs(sum(w.values()) - 1) > 1e-8
+    ):
+        raise ValueError("四项权重之和应为 1")
+    folder = ROOT / run
+    folder.mkdir()
+    write(ROOT / "prepare", cfg)
+    for _ in range(150):
+        if response := read(folder / "input"):
+            if "error" in response:
+                raise ValueError(response["error"])
+            cfg["items"] = response["items"]
+            break
+        time.sleep(0.1)
+    else:
+        raise ValueError("数据库上游未响应")
     cfg["sky"] = sky_grid(site, epoch, cfg["duration"])
-    cfg["plan"] = project(cfg, cfg["items"], 0, [180, 45])
     if previous := active():
         old = ROOT / previous
         ctrl = read(old / "control")
@@ -68,8 +92,6 @@ def start(data):
             write(old / "control", original)
             raise ValueError("旧场次未结清，请检查设备与连接")
         event(old, frozen, "archive")
-    folder = ROOT / run
-    folder.mkdir()
     write(folder / "night", cfg)
     c = {
         "at": 0,
@@ -163,11 +185,13 @@ def predict():
                 pose = [180, 45]
                 job = None
                 blocked = False
+            if "poll_s" not in cfg:
+                continue
             changes, index = tail(folder, index)
             dirty = False
             for ev in changes:
                 kind = ev["kind"]
-                if kind in ("frame", "forecast", "link", "end", "archive"):
+                if kind in ("poll", "frame", "forecast", "link", "end", "archive"):
                     continue
                 dirty = True
                 if kind == "decision":
@@ -181,6 +205,13 @@ def predict():
                 if kind == "finish":
                     pose = ev["pose"]
                     job = None
+                if kind == "control" and ev["action"] == "L0_AVAILABLE" and job:
+                    job = job | {
+                        "end": job["start"]
+                        + job["motion"]["slew"]
+                        + job["motion"]["settle"]
+                        + ev["stopAt"] * (job["r"]["exptime"] + cfg["readout"])
+                    }
                 if kind == "command":
                     blocked = bool(set(ev["faults"]) & {"weather", "safe"})
             if not dirty:
@@ -280,7 +311,10 @@ class API(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    if not active():
+    if not active() or (
+        "poll_s" not in read(ROOT / active() / "night")
+        and read(ROOT / active() / "device", {}).get("finished")
+    ):
         start(
             {
                 "date": "2026-12-14",

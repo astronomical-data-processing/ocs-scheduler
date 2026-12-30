@@ -61,3 +61,28 @@ ALTER TABLE ocs.queue_items ADD CONSTRAINT queue_items_status_check
 CREATE UNIQUE INDEX IF NOT EXISTS one_alert ON ocs.obs_requests(tel_id,(payload->>'alert_id'))
     WHERE payload->>'alert_id' IS NOT NULL;
 ALTER TABLE ocs.tasks ADD COLUMN IF NOT EXISTS dispatched_at timestamptz;
+
+-- Producers publish a complete ordered JSON array atomically. Copy it to the
+-- night at opening so subsequent changes to a batch cannot change a live run.
+CREATE TABLE IF NOT EXISTS ocs.source_batches (
+    batch_id text PRIMARY KEY,
+    items jsonb NOT NULL CHECK (jsonb_typeof(items) = 'array')
+);
+CREATE TABLE IF NOT EXISTS ocs.nights (
+    run text PRIMARY KEY,
+    tel_id bigint NOT NULL UNIQUE,
+    batch_id text NOT NULL REFERENCES ocs.source_batches,
+    epoch timestamptz NOT NULL,
+    items jsonb NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ocs.incoming_alerts (
+    run text NOT NULL REFERENCES ocs.nights,
+    alert_id text NOT NULL,
+    payload jsonb NOT NULL,
+    source text NOT NULL DEFAULT 'upstream',
+    received_at timestamptz NOT NULL DEFAULT now(),
+    outcome text,
+    PRIMARY KEY (run,alert_id)
+);
+CREATE INDEX IF NOT EXISTS pending_alerts ON ocs.incoming_alerts(run,received_at)
+    WHERE outcome IS NULL;

@@ -2,34 +2,15 @@
 
 from datetime import UTC, datetime, timedelta
 
-from ..aaos.protocol import handle
 from ..aaos.siu import encode
 from ..aaos.station import adapter
+from ..algorithm.constraints import unavailable
 from ..data.database import Database
-from ..models import ObservationRequest
+from ..models import Conditions, ObservationContext, TaskResult
 from ..scheduler import Scheduler
 from .motion import choose, inspect
-from .store import ROOT, active, event, iso, now, read
-
-
-def request(cfg, r):
-    return ObservationRequest(
-        request_id=r["id"],
-        target=r["id"],
-        level=r["level"],
-        start=iso(cfg, r["start"]),
-        end=iso(cfg, r["end"]),
-        ra=r["ra"],
-        dec=r["dec"],
-        exptime=r["exptime"],
-        nframes=r["nframes"],
-        filter=r["filter"],
-        priority=r["priority"],
-        max_cloud_pct=r["cloud"],
-        min_moon_sep=r["moon"],
-        allow_partial=True,
-        alert_received_at=iso(cfg, r["start"]) if r["level"] != "normal" else None,
-    )
+from .store import ROOT, active, event, now, read
+from .upstream import normalize, request
 
 
 class Live:
@@ -41,15 +22,22 @@ class Live:
             raise ValueError("obsolete night")
         self.folder = ROOT / run
         self.cfg = read(self.folder / "night")
+        if "poll_s" not in self.cfg:
+            raise ValueError("archive only")
         self.base = datetime.fromtimestamp(self.cfg["epoch"], UTC)
         # A unique virtual instrument per run keeps existing task keys and old runs intact.
         site = self.site.model_copy(update={"tel_id": self.cfg["tel"]})
         self.scheduler = Scheduler(
             site, Database(self.dsn, site.tel_id), self.clock, adapter(peer, site.tel_id)
         )
-        self.scheduler.submit([request(self.cfg, r) for r in self.cfg["items"]])
-        self.orders = {x["id"]: i for i, x in enumerate(self.cfg["plan"])}
-        self.pose = [180, 45]
+        with self.scheduler.db.transaction() as repo:
+            repo.cur.execute(
+                "SELECT items FROM ocs.nights WHERE run=%s AND tel_id=%s", (run, site.tel_id)
+            )
+            rows = repo.cur.fetchone()["items"]
+            self.orders = {r["id"]: r["order"] for r in rows}
+            for r in rows:
+                repo.ingest(request(self.cfg, r), self.clock())
 
     def clock(self):
         return self.base + timedelta(seconds=self.elapsed())
@@ -86,84 +74,154 @@ class Live:
             "order": self.orders.get(r.request_id, 999999),
         }
 
+    def ingest_alerts(self, repo, at):
+
+        repo.cur.execute(
+            """SELECT alert_id,payload,source FROM ocs.incoming_alerts
+            WHERE run=%s AND outcome IS NULL ORDER BY received_at,alert_id FOR UPDATE""",
+            (self.cfg["run"],),
+        )
+        accepted = []
+        for entry in repo.cur.fetchall():
+            key = entry["alert_id"]
+            try:
+                r = normalize(self.cfg, entry["payload"] | {"id": key}, self.site)
+                if r["level"] == "normal" or r["id"] != key or key in self.orders:
+                    raise ValueError("invalid alert")
+                if repo.ingest(request(self.cfg, r), at):
+                    accepted.append(
+                        (r, {"auto": "自动", "manual": "手动"}.get(entry["source"], "上游"))
+                    )
+                outcome = "accepted"
+            except (ValueError, KeyError, TypeError, OverflowError):
+                outcome = "rejected"
+            repo.cur.execute(
+                "UPDATE ocs.incoming_alerts SET outcome=%s WHERE run=%s AND alert_id=%s",
+                (outcome, self.cfg["run"], key),
+            )
+        return accepted
+
     def dispatch(self, msg):
-        if active() != self.cfg["run"]:
-            raise ValueError("obsolete night")
-        s = self.scheduler
-        op = msg["GENERAL-INFO"]["operate"]
-        if op not in ("request", "conditions", "alert"):
-            return handle(s, msg)
-        self.pose = msg["pose"]
-        if op == "alert":
-            r = msg["r"]
-            if s.submit([request(self.cfg, r)]):
-                event(self.folder, self.elapsed(), "alert", r=r, source=msg["source"])
-        if op == "conditions":
-            from ..models import Conditions
-
-            s.observe_conditions(Conditions.model_validate(msg["conditions"]))
+        header = msg["GENERAL-INFO"]
+        if (
+            active() != self.cfg["run"]
+            or header["operate"] != "poll"
+            or msg["TELESCOPE-INFO"]["tel_id"] != self.cfg["tel"]
+        ):
+            raise ValueError("wrong station or operation")
+        inquiry = header["request_id"]
+        if not isinstance(inquiry, str) or not inquiry or len(inquiry) > 64:
+            raise ValueError("invalid inquiry")
+        c = Conditions.model_validate(msg["conditions"])
+        for angles in (msg["pose"], msg["next_pose"]):
+            if len(angles) != 2 or not 0 <= angles[0] < 360 or not -90 <= angles[1] <= 90:
+                raise ValueError("invalid pose")
+        pose = msg["pose"]
+        result = TaskResult.model_validate(msg["result"]) if msg.get("result") else None
+        current = msg.get("current")
+        if c.idle == bool(current) or (current and result):
+            raise ValueError("inconsistent station snapshot")
         t = self.elapsed()
-        with s.db.transaction() as repo:
-            ctx = s.context(repo)
-            c = ctx.conditions
-            if op == "request" and (
-                previous := s.replay(repo, msg["GENERAL-INFO"]["request_id"], ctx)
-            ):
-                answer = encode(previous, s.site)
-                if answer["OCS"]["action"] == "TASK":
-                    answer["record"] = self.record(previous.item)
-                return answer
+        at = self.base + timedelta(seconds=t)
+        ctx = ObservationContext(site=self.scheduler.site, conditions=c, now=at)
+        audit = None
+        with self.scheduler.db.transaction() as repo:
+            if receipt := msg.get("receipt"):
+                d, ident = receipt["dispatch_id"], receipt["task_id"]
+                previous = repo.lookup(d)
+                if not previous or previous["result"] is None:
+                    repo.bind(d, ident, at)
+                    repo.dispatched(d, ident, datetime.fromisoformat(receipt["dispatched_at"]), at)
+            if result:
+                repo.finish(result, at, ctx.site)
+            repo.event("conditions", c.model_dump(mode="json"))
+            alerts = self.ingest_alerts(repo, at)
+            repo.refresh(at, ctx.site)
             task = repo.active()
-            if op != "request" and not task and op == "conditions":
-                return {"ack": op}
-            repo.refresh(ctx.now, s.site)
-            items, rows = self.items(repo)
-            if op == "request":
-                from ..algorithm.constraints import unavailable
-
-                why = unavailable(ctx) or ("未结派发" if task else None)
-                if why:
-                    pick, details = None, {}
+            why = unavailable(ctx, require_idle=False)
+            answer = {"OCS": {"action": "WAIT"}}
+            if task and current and task.dispatch_id == current["dispatch_id"]:
+                answer = {"OCS": {"action": "CONTINUE"}}
+                why = why or "busy"
+                future = msg["next_poll"]
+                if (
+                    why == "busy"
+                    and task.item.request.level == "normal"
+                    and t < future < self.cfg["duration"]
+                    and not msg.get("closing")
+                ):
+                    for r in self.items(repo)[1]:
+                        if (
+                            r["level"] == "L0"
+                            and not inspect(self.cfg, r, future, msg["next_pose"], c.cloud_pct)[
+                                "why"
+                            ]
+                        ):
+                            answer = {
+                                "OCS": {"action": "L0_AVAILABLE", "target": r["id"], "at": future}
+                            }
+                            why = "L0"
+                            break
+            elif task and not current and repo.replay(inquiry):
+                r = self.record(task.item)
+                if why or msg.get("closing") or inspect(self.cfg, r, t, pose, c.cloud_pct)["why"]:
+                    # Station retained the inquiry but never accepted the lost TASK.
+                    repo.finish(
+                        TaskResult(
+                            dispatch_id=task.dispatch_id,
+                            task_id=None,
+                            event_id="N" + task.dispatch_id,
+                            status="INCOMPLETE",
+                            actual_nframes=0,
+                            reason="NOT_STARTED",
+                            released=True,
+                            ended_at=at,
+                        ),
+                        at,
+                        ctx.site,
+                    )
+                    why = why or "dispatch_expired"
                 else:
-                    pick, details, why = choose(self.cfg, rows, t, self.pose, c.cloud_pct)
+                    answer = encode(task, ctx.site) | {"record": r}
+            elif task or current:
+                why = "unresolved_dispatch"
+            elif msg.get("closing") or t >= self.cfg["duration"]:
+                why = "night_closed"
+            elif not why and repo.replay(inquiry) is None:
+                items, rows = self.items(repo)
+                pick, details, why = choose(self.cfg, rows, t, pose, c.cloud_pct)
                 if pick:
                     item = items[rows.index(pick)]
                     task = repo.dispatch(
-                        item,
-                        msg["GENERAL-INFO"]["request_id"],
-                        ctx,
-                        why,
-                        span=timedelta(seconds=details[pick["id"]]["span"]),
+                        item, inquiry, ctx, why, span=timedelta(seconds=details[pick["id"]]["span"])
                     )
-                    response = encode(task, s.site) | {"record": pick}
-                else:
-                    response = {"OCS": {"action": "WAIT", "retry_at": iso(self.cfg, t + 30)}}
+                    answer = encode(task, ctx.site) | {"record": pick}
                 audit = {
-                    "pose": self.pose,
-                    "cloud": c.cloud_pct if c else None,
+                    "pose": pose,
+                    "cloud": c.cloud_pct,
                     "pick": pick and pick["id"],
                     "reason": why,
                     "details": details,
                     "rows": rows,
                 }
                 repo.event("decision", {"t": t, **audit})
-        if op == "request":
+            poll = {
+                "action": answer["OCS"]["action"],
+                "reason": why,
+                "current": current,
+                "cloud": c.cloud_pct,
+                "safe": c.safe,
+                "pose": pose,
+                "next_poll": msg["next_poll"],
+                "target": answer["OCS"].get("target") or answer.get("record", {}).get("id"),
+                "ack": result.event_id if result else None,
+            }
+            repo.event("poll", poll)
+        for r, source in alerts:
+            event(self.folder, t, "alert", r=r, source=source)
+        if audit:
             event(self.folder, t, "decision", **audit)
-            return response
-        if c and c.safe and (not task or task.item.request.level == "normal"):
-            for r in rows:
-                if r["level"] != "L0" or inspect(self.cfg, r, t, self.pose, c.cloud_pct)["why"]:
-                    continue
-                cmd = {"action": "INTERRUPT" if task else "WAKEUP", "qid": r["qid"]}
-                if task:
-                    cmd["dispatch_id"] = task.dispatch_id
-                cmd["command_id"] = f"{cmd['action']}-{cmd.get('dispatch_id', 'idle')}-{r['qid']}"
-                if getattr(self, "accepted", None) != cmd["command_id"]:
-                    reply = s.call("control", command=cmd)
-                    if reply.get("accepted") and reply.get("command_id") == cmd["command_id"]:
-                        self.accepted = cmd["command_id"]
-                        event(
-                            self.folder, self.elapsed(), "control", action=cmd["action"], id=r["id"]
-                        )
-                break
-        return {"ack": op}
+        event(self.folder, t, "poll", **poll)
+        answer["OCS"]["reason"] = why
+        answer["ack"] = poll["ack"]
+        return answer

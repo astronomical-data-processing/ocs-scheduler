@@ -5,15 +5,24 @@ import os
 import socket
 import time
 from pathlib import Path
-from threading import Event
 from uuid import uuid4
 
 from ..aaos.protocol import receive, send
 from ..aaos.session import Session
-from .motion import position, slew
-from .store import ROOT, active, alerts, event, iso, now, read, write
+from .motion import inspect, position
+from .store import ROOT, active, event, iso, now, read, write
 
 log = logging.getLogger(__name__)
+
+
+def stop_frame(job, t, deadline, readout):
+    """Last frame we can read before the next slot. Never begin another exposure."""
+    first = job["start"] + job["motion"]["slew"] + job["motion"]["settle"]
+    if t < first:
+        return 0
+    step = job["r"]["exptime"] + readout
+    done = int((t - first) / step)
+    return min(job["r"]["nframes"], done + int(first + (done + 1) * step <= deadline))
 
 
 class Instrument:
@@ -22,11 +31,10 @@ class Instrument:
         self.folder = ROOT / run
         self.cfg = read(self.folder / "night")
         self.path = self.folder / "device"
-        self.s = read(self.path, {"pose": [180, 45], "auto": 0, "manual": 0, "faults": []})
-        self.alerts = alerts(self.cfg)
-        self.stop = Event()
+        self.s = read(self.path, {"pose": [180, 45]})
+
         self.peer = None
-        self.connect_at = self.refresh = self.retry = 0
+        self.connect_at = 0
         self.backoff = 1
         self.connected = None
 
@@ -45,15 +53,7 @@ class Instrument:
             }
         if op == "etc":
             return {"exptime": 60, "nframes": 1}
-        c = msg["command"]
-        if c["action"] == "WAKEUP":
-            self.retry = 0
-            ok = not job
-        else:
-            ok = bool(job and not self.s.get("result") and c["dispatch_id"] == job["dispatch"])
-            if ok:
-                self.stop.set()
-        return {"command_id": c["command_id"], "accepted": ok}
+        raise ValueError("polling station does not accept push control")
 
     def connect(self):
         sock = socket.create_connection((self.args.host, self.args.port), timeout=3)
@@ -72,7 +72,7 @@ class Instrument:
             if welcome["kind"] != "welcome":
                 raise ValueError("handshake")
             self.peer = Session(sock, self.callback)
-            self.refresh = 0
+
             self.backoff = 1
         except Exception:
             sock.close()
@@ -80,7 +80,7 @@ class Instrument:
 
     def rpc(self, op, **fields):
         header = {"operate": op}
-        if op == "request":
+        if op == "poll":
             header["request_id"] = self.s["inquiry"]
         reply = self.peer.call(
             {
@@ -114,12 +114,9 @@ class Instrument:
             if typ == "slew" and t < first or typ == "expose" and t >= first:
                 reason = typ.upper() + "_FAILED"
                 self.save(failed=c["fail"])
-        if self.stop.is_set() and "stopAt" not in j:
-            j["stopAt"] = 0 if t < first else min(r["nframes"], done + 1)
-            self.save(job=j)
         if "stopAt" in j and done >= j["stopAt"]:
             done = j["stopAt"]
-            reason = "PREEMPTED"
+            reason = reason or "PREEMPTED"
         if done != self.s["frames"]:
             for k in range(self.s["frames"] + 1, done + 1):
                 event(self.folder, first + k * step, "frame", id=r["id"], num=k)
@@ -142,94 +139,124 @@ class Instrument:
 
     def network(self, t, c):
         s = self.s
-        if s.get("job"):
-            j = s["job"]
-            if not s.get("sent"):
-                self.rpc(
-                    "sent",
-                    receipt={
-                        "dispatch_id": j["dispatch"],
-                        "task_id": j["task"],
-                        "dispatched_at": iso(self.cfg, j["start"]),
-                    },
-                )
-                self.save(sent=True)
-            if s.get("result"):
-                if self.rpc("result", result=s["result"]).get("ack") != s["result"]["event_id"]:
-                    raise ValueError("result mismatch")
-                event(self.folder, t, "ack", id=j["r"]["id"])
-                self.stop.clear()
-                self.save(job=None, result=None, sent=False, inquiry=None)
-                self.refresh = 0
-        if c.get("closing"):
-            if not self.s.get("job"):
-                self.save(finished=True)
+        closing = c.get("closing") or t >= c["duration"]
+        if not closing and (not c["rate"] or t < s.get("next_poll", 0)):
             return
+        interval = self.cfg["poll_s"]
+        future = (int(t // interval) + 1) * interval
+        # Persist the slot before sending so reconnects cannot create extra polls.
+        inquiry = s.get("inquiry") or uuid4().hex
+        self.save(inquiry=inquiry, next_poll=future)
+        job = s.get("job")
+        pending = s.get("result")
+        current = receipt = None
+        next_pose = s["pose"]
+        if job and not job.get("not_started"):
+            receipt = {
+                "dispatch_id": job["dispatch"],
+                "task_id": job["task"],
+                "dispatched_at": iso(self.cfg, job["start"]),
+            }
+            if not pending:
+                current = {
+                    "dispatch_id": job["dispatch"],
+                    "id": job["r"]["id"],
+                    "frames": s["frames"],
+                    "end": job["end"],
+                }
+                next_pose = position(self.cfg["sky"], job, min(future, job["end"]))
         safe = not set(c["faults"]).intersection(("weather", "safe"))
-        if t >= self.refresh or self.last_conditions != (safe, c["cloud"]):
-            self.rpc(
-                "conditions",
-                conditions={
-                    "observed_at": iso(self.cfg, t),
-                    "safe": safe,
-                    "automatic": True,
-                    "idle": not s.get("job"),
-                    "cloud_pct": c["cloud"],
-                },
-            )
-            self.last_conditions = (safe, c["cloud"])
-            self.refresh = t + 10
-        for source, queue, key in [("自动", self.alerts, "auto"), ("手动", c["manual"], "manual")]:
-            while s[key] < len(queue) and queue[s[key]]["start"] <= t:
-                self.rpc("alert", r=queue[s[key]], source=source)
-                self.save(**{key: s[key] + 1})
-        if s.get("job") or not safe or t < self.retry or not c["rate"] or t >= c["duration"]:
-            return
-        if not s.get("inquiry"):
-            self.save(inquiry=uuid4().hex)
-        answer = self.rpc("request")
-        if answer["OCS"]["action"] == "WAIT":
-            self.retry = t + 30
-            self.save(inquiry=None)
-            return
-        d = answer["GENERAL-INFO"]["dispatch_id"]
-        ident = s["inquiry"]
-        if self.rpc("bind", receipt={"dispatch_id": d, "task_id": ident}).get("ack") != d:
-            raise ValueError("binding mismatch")
-        r = answer["record"]
+        reply = self.rpc(
+            "poll",
+            conditions={
+                "observed_at": iso(self.cfg, t),
+                "safe": safe,
+                "automatic": True,
+                "idle": not current,
+                "cloud_pct": c["cloud"],
+            },
+            current=current,
+            receipt=receipt,
+            result=pending,
+            next_pose=next_pose,
+            next_poll=future,
+            closing=bool(closing),
+        )
+        if pending:
+            if reply.get("ack") != pending["event_id"]:
+                raise ValueError("result mismatch")
+            event(self.folder, now(read(self.folder / "control")), "ack", id=job["r"]["id"])
+        action = reply["OCS"]["action"]
         n = now(read(self.folder / "control"))
-        m = slew(self.cfg["sky"], n, s["pose"], r)
-        end = n + m["slew"] + m["settle"] + (r["exptime"] + self.cfg["readout"]) * r["nframes"]
-        if end > r["end"]:
-            self.rpc(
-                "result",
-                result={
-                    "dispatch_id": d,
-                    "task_id": ident,
-                    "event_id": "E" + ident,
-                    "status": "INCOMPLETE",
-                    "actual_nframes": 0,
-                    "reason": "NOT_STARTED",
-                    "released": True,
-                    "ended_at": iso(self.cfg, n),
-                },
-            )
-            self.save(inquiry=None)
+        if action == "L0_AVAILABLE" and current and job["r"]["level"] == "normal":
+            self.advance(n, c)
+            if not s.get("result") and "stopAt" not in job:
+                job["stopAt"] = stop_frame(job, n, future, self.cfg["readout"])
+                self.save(job=job)
+                event(
+                    self.folder,
+                    n,
+                    "control",
+                    action="L0_AVAILABLE",
+                    id=reply["OCS"]["target"],
+                    stopAt=job["stopAt"],
+                )
+                self.advance(n, c)
+        if action != "TASK":
+            if action not in ("L0_AVAILABLE", "CONTINUE", "WAIT"):
+                raise ValueError("unknown scheduling response")
+            if pending:
+                self.save(job=None, result=None, inquiry=None)
+            else:
+                self.save(inquiry=None)
             return
-        job = {"dispatch": d, "task": ident, "r": r, "start": n, "motion": m, "end": end}
-        self.save(job=job, frames=0)
+        if current:
+            raise ValueError("duplicate dispatch")
+        d = reply["GENERAL-INFO"]["dispatch_id"]
+        r = reply["record"]
+        state = read(self.folder / "control")
+        check = inspect(self.cfg, r, n, s["pose"], state["cloud"])
+        if (
+            check["why"]
+            or closing
+            or state.get("closing")
+            or set(state["faults"]) & {"weather", "safe"}
+        ):
+            result = {
+                "dispatch_id": d,
+                "task_id": inquiry,
+                "event_id": "E" + inquiry,
+                "status": "INCOMPLETE",
+                "actual_nframes": 0,
+                "reason": "NOT_STARTED",
+                "released": True,
+                "ended_at": iso(self.cfg, n),
+            }
+            self.save(
+                job={"dispatch": d, "task": inquiry, "r": r, "not_started": True},
+                result=result,
+                inquiry=None,
+            )
+            return
+        job = {
+            "dispatch": d,
+            "task": inquiry,
+            "r": r,
+            "start": n,
+            "motion": check["motion"],
+            "end": n + check["span"],
+        }
+        self.save(job=job, frames=0, result=None, inquiry=None)
         event(self.folder, n, "job", job=job)
-        self.refresh = 0
 
     def loop(self):
-        self.last_conditions = None
         while active() == self.cfg["run"]:
             Path("/tmp/online").touch()
             c = read(self.folder / "control")
             t = now(c)
             if c["rate"] or c.get("closing") or c["faults"]:
                 self.advance(t, c)
-            if c.get("closing") and not self.s.get("job"):
+            if c.get("closing") and not self.s.get("job") and not self.s.get("inquiry"):
                 self.save(finished=True)
                 time.sleep(0.1)
                 continue
@@ -244,11 +271,14 @@ class Instrument:
                     and time.monotonic() >= self.connect_at
                 ):
                     self.connect()
+                if not self.peer and t >= self.s.get("next_poll", 0):
+                    interval = self.cfg["poll_s"]
+                    self.save(next_poll=(int(t // interval) + 1) * interval)
                 if self.connected != bool(self.peer):
                     self.connected = bool(self.peer)
                     event(self.folder, t, "link", online=self.connected)
                 if self.peer:
-                    if t >= c["duration"] and not self.s.get("job"):
+                    if t >= c["duration"] and not self.s.get("job") and not self.s.get("inquiry"):
                         if not self.s.get("finished"):
                             self.save(finished=True)
                             event(self.folder, t, "end")
@@ -270,7 +300,7 @@ def run(site, args):
     while True:
         run_id = active()
         Path("/tmp/online").touch()
-        if run_id:
+        if run_id and "poll_s" in read(ROOT / run_id / "night"):
             Instrument(site, args, run_id).loop()
         else:
             time.sleep(0.5)

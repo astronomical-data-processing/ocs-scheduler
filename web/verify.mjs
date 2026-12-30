@@ -1,6 +1,7 @@
 import { chromium } from "playwright";
 import assert from "node:assert/strict";
 const browser = await chromium.launch({
+  channel: process.env.OCS_BROWSER || undefined,
   args: ["--enable-unsafe-swiftshader", "--no-proxy-server"],
 });
 const url = process.env.OCS_URL || "http://127.0.0.1:8080";
@@ -33,6 +34,9 @@ try {
       await page.click("#follow");
       await page.click("#reset");
     } else {
+      assert.equal(await page.locator(".rail").count(), 2);
+      await page.waitForSelector("#polls tbody tr");
+      await page.waitForSelector("#queue tbody tr");
       await page.click('[data-modal="decision"]');
       await page.waitForSelector("dialog table");
       await page.click("#close");

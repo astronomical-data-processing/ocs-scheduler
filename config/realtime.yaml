@@ -1,0 +1,7 @@
+poll_s: 60
+candidates: 10
+weights:
+  order: 0.35
+  slew: 0.25
+  urgency: 0.25
+  quality: 0.15
