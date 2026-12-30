@@ -1,66 +1,137 @@
-# OCS Scheduler · AAOS 单台望远镜调度算法
+# OCS Scheduler · 单台望远镜实时调度
 
-**AAOS 负责执行观测，OCS Scheduler 负责选择下一个目标。** 当望远镜拍完一组图像，AAOS 观测线程会再次向台站申请任务。本仓库提供一个独立的 Python 服务，接在 AAOS 站级调度服务的外部算法接口上。每次询问只返回一项可执行的观测任务，或给出等待原因和下次询问时间。
+**虚拟 AAOS 执行观测，OCS Scheduler 决定下一步拍什么。** 每次望远镜空闲时，调度器结合当前指向、可观测窗口、任务优先级和剩余帧数，返回一项任务或等待原因。两个网页分别展示望远镜的动作和调度器的选择依据。
 
-[独立运行算法](#独立运行算法) · [启动调度服务](#启动调度服务) · [AAOS 报文与接入说明](AAOS.md) · [算法接口与月度回放](ALGORITHM.md)
+[系统架构](#系统架构) · [观测流程](#观测流程) · [可视化控制台](#可视化控制台) · [快速启动](#快速启动) · [独立运行算法](#独立运行算法)
 
-> 当前四容器版请先阅读 [可视化控制台与部署](VISUALIZATION.md)。[望远镜监控](http://192.168.99.111:8080/telescope) · [调度器总览](http://192.168.99.111:8080/scheduler)
+当前版本在一台主机上用 Docker Compose 模拟整夜观测。使用加速时钟和随机任务，可自动生成或手动注入临时观测目标（ToO）。原生 AAOS C 端尚未接入，模拟器不驱动真实设备，也不生成 FITS 文件。
 
-## 在 AAOS 中的位置
+## 系统架构
 
-| 参与方 | 负责什么 |
-| --- | --- |
-| 上游观测管理与告警平台 | 审批科学需求、归并重复告警，向调度服务提交普通需求或临时后随目标（ToO）。 |
-| 本仓库的调度服务 | 维护采样队列，结合现场状态和天文约束选源，返回坐标、仪器设置、单帧曝光时长和本次帧数。根据终态回报计算还差多少帧。 |
-| AAOS 站级调度服务 | 接收观测线程的领任务请求，调用外部算法，生成执行号并将任务交给观测线程。 |
-| AAOS 观测线程与设备服务 | 控制转台、圆顶和相机，保存图像，处理安全联锁和设备停止。现场始终有权拒绝或中止观测。 |
+```mermaid
+flowchart TB
+    subgraph browser["浏览器 · 两个独立视图"]
+        T["望远镜监控 /telescope"]
+        S["调度器总览 /scheduler"]
+    end
+    subgraph host["单机 Docker Compose · 四个容器"]
+        W["web · 页面与 HTTP API"]
+        L[("共享卷 /lab<br/>时钟、控制、设备状态、回放事件")]
+        A["aaos-simulator<br/>虚拟望远镜与相机"]
+        O["scheduler<br/>选源、派发与结算"]
+        D[("db · PostgreSQL 16<br/>需求、采样、派发与结果")]
+        W <-->|读取事件与写入控制| L
+        A <-->|设备状态与模拟时钟| L
+        O <-->|决策事件与模拟时钟| L
+        A <-->|单条双向 TCP 长连接 9100| O
+        O <-->|SQL| D
+    end
+    T <-->|HTTP 8080| W
+    S <-->|HTTP 8080| W
+```
 
-以 AAOS `93c4bd3` 为例，观测线程在 `drivers/thread.c` 的 `__ObservationThread_cycle()` 中调用 `scheduler_get_task_by_telescope_id()`，经 RPC 到达站级服务。在 `unix_stream` 模式下，`drivers/scheduler.c` 中的 `__Scheduler_ipc_write_and_read()` 使用旧 Unix 域套接字。本版服务改为单条双向 TCP 长连接，由虚拟 AAOS 接入。原生 C 端保持原样，不能直连新协议。Python 端由 [handle()](src/ocs_scheduler/aaos/protocol.py) 解析请求，依次调用 [get_next_task()](src/ocs_scheduler/scheduler.py) 和 [select_next()](src/ocs_scheduler/algorithm/selector.py)，最后由 [encode()](src/ocs_scheduler/aaos/siu.py) 组装调度信息单元（SIU）或等待答复。
+| 容器 | 负责的工作 | 主要入口 |
+| --- | --- | --- |
+| `aaos-simulator` | 主动连接调度器，模拟双轴转向、稳定、跟踪、曝光与读出，回报完成或终止结果 | [device.py](src/ocs_scheduler/lab/device.py) |
+| `scheduler` | 评估候选、处理抢占、记录派发、结算有效帧数 | [dispatch.py](src/ocs_scheduler/lab/dispatch.py) · [motion.py](src/ocs_scheduler/lab/motion.py) |
+| `db` | 持久化观测需求、采样队列、任务尝试和业务事件 | [schema.sql](src/ocs_scheduler/data/schema.sql) |
+| `web` | 提供两个页面与控制 API，计算预测轨道，读取历史事件 | [web.py](src/ocs_scheduler/lab/web.py) · [前端](web/) |
 
-**接入进度**　AAOS 已有领任务和内部状态上报路径。本仓库实现了调度侧接口。要连续观测，台站还需提供适配端，发送现场条件、登记执行号、核实图像并回传结果。仅接通原生领任务接口时，没有有效条件会返回 `stale_conditions`，已有派发却未收到结果时会返回 `unresolved_dispatch`。完整原生进程链和实机停稳时间仍待联调。
+**任务与结果**走 AAOS 和调度器之间的 TCP 会话，只有调度器直接读写 PostgreSQL。**模拟控制与回放**依赖三个应用容器共同挂载的 `/lab` 卷。浏览器约每 550 毫秒增量读取事件，前端在两次更新之间插值显示姿态。恢复完整场次需要同时保留数据库和共享卷。
 
-## 一次观测如何流转
+## 观测流程
 
-下图以 M31 的一次采样为例。图中标有“扩展”的消息需要台站适配端配合。正常曝光期间，AAOS 在本地跟踪进度，整组完成或中途终止时才向算法报告一次结果。
+新建模拟夜时，系统随机生成目标和观测参数，保存日间初排。夜间每次申请任务都会重新评估候选，初排顺序只供参考。
 
 ```mermaid
 sequenceDiagram
-    participant T as AAOS 观测线程
-    participant S as AAOS 站级服务与适配端
-    participant P as OCS Scheduler
-    participant D as 调度库 PostgreSQL
-    S->>P: conditions（扩展）采集时间、安全许可、自动模式、空闲状态、云量
-    T->>S: RPC 申请下一项任务
-    S->>P: request 望远镜号 tel_id、时间 timestam
-    P->>D: 读取条件、未结派发和候选采样
-    P->>P: 检查可观测性，按等级和时间窗选择
-    alt 有可执行任务
-        P->>D: 复核并占用采样，保存派发号 D17
-        P-->>S: TASK 返回 D17、M31 坐标、R 波段、5 帧 × 60 秒
-        S->>S: AAOS 生成执行号 81
-        S->>P: bind（扩展）关联 D17 与 81
-        P-->>S: ack D17
-        S-->>T: 下发执行号 81 和观测参数
-        S->>P: sent（扩展）登记指令实际下发时间
-        T->>T: 转向、配置、连续曝光
-        T->>S: 原生状态上报，执行号 81 和完成或终止状态
-        S->>S: 核对实际保存的文件和设备释放状态
-        S->>P: result（扩展）事件号 E41、D17、81、实存帧数、结束时间和释放状态
-        P->>D: 按事件号去重，保存结果并更新采样进度
-        P-->>S: ack E41
-    else 暂时不能观测
-        P-->>S: WAIT 返回 reason 和 retry_at
-        S-->>T: 等待唤醒或到时重新申请
+    participant A as 虚拟 AAOS
+    participant O as OCS 调度器
+    participant D as PostgreSQL
+    A->>O: 建立 TCP 连接，提交台站与场次标识
+    O-->>A: 确认会话
+    loop 观测夜内每次空闲时
+        A->>O: 申请任务，附当前方位角和高度角
+        O->>D: 查询剩余采样和未结派发
+        O->>O: 检查观测窗口、可见性、优先级和转向耗时
+        alt 有可执行目标
+            O->>D: 占用采样，记录派发号
+            O-->>A: TASK 目标坐标、滤镜、曝光时长和帧数
+            A->>O: 绑定执行号，登记开始执行
+            A->>A: 双轴转向、稳定、跟踪、曝光与读出
+            opt 可观测的 L0 需要抢占普通任务
+                O->>A: 通过原连接请求中断
+                A->>A: 停止当前任务，释放设备
+            end
+            A->>O: 完成或终止，回报有效帧数和释放状态
+            O->>D: 按事件号去重，更新采样进度
+            O-->>A: 确认结果
+        else 暂时不能观测
+            O-->>A: WAIT 等待原因和重试时间
+        end
     end
 ```
 
-**如果第 4 帧曝光时来了紧急告警**，算法会先检查 L0 目标是否可拍。若当前在拍普通目标，算法请求 AAOS 中断原派发 D17。台站受理中断后，D17 继续占用望远镜。只有台站确认设备释放并回报结果，下一轮申请才能领取 L0。若原任务已保存 3 帧且允许累计，后续补拍 2 帧，沿用采样编号 `qid`，另建派发号和执行号。
+- **转向耗时**按方位轴和高度轴并行运动计算，取较慢一轴的耗时再加稳定时间。优先级和时间条件相同时，模拟调度器优先选择转向更快的目标。
+- **紧急抢占**需要等原任务结算、设备释放后才能派发下一项任务。例如一组 5 帧在第 4 帧曝光时中断，若已读出 3 帧且允许累计，后续只需补拍 2 帧。
+- **连接中断**时虚拟 AAOS 继续当前观测，重连后补报结果。调度器按事件号去重，避免重复累计帧数。协议细节见 [AAOS 接入说明](AAOS.md)。
 
-**如果通信中断**，同一次询问可用相同的 `request_id` 重试。原派发尚未绑定且条件仍允许时，算法重放原答复。已经绑定或结果不明时，适配端可发 `reconcile` 让算法反查现场。重复回报沿用 `event_id`，避免重复计帧。原生的 `scheduler_update_task_status(task_id, status)` 只更新 AAOS 侧状态，无法单独确定实存帧数。
+## 可视化控制台
 
-### TCP 通信
+以下截图来自同一模拟夜的相邻时刻。可以在望远镜页观察目标 **T0099** 的跟踪与曝光，再到调度器页查看它为什么被选中。
 
-虚拟台站主动连接调度器。领任务、条件、绑定、执行、回报与反向 control、query、etc 共享同一个会话。双方均可在等待回复时处理反向消息。详见 [AAOS.md](AAOS.md)。
+### 望远镜监控
+
+[打开局域网望远镜页](http://192.168.99.111:8080/telescope) · [本机访问](http://127.0.0.1:8080/telescope)
+
+左侧展示地平式望远镜的实时姿态和指向，右侧显示目标坐标、滤镜、帧进度及设备状态。拖动旋转视角，滚轮缩放。
+
+![望远镜正在跟踪 T0099，右侧显示第 4 帧曝光进度和设备状态](docs/images/telescope.png)
+
+<details>
+<summary>展开天球全景，查看目标分布与望远镜指向</summary>
+
+切换到“天球全景”后，可独立开关恒星背景、坐标网格、各类目标、指向、可见性边界、日月和历史轨迹等图层。恒星背景为示意。
+
+![天球全景中的当前指向、坐标网格和候选目标](docs/images/globe.png)
+
+</details>
+
+### 调度器总览
+
+[打开局域网调度器页](http://192.168.99.111:8080/scheduler) · [本机访问](http://127.0.0.1:8080/scheduler)
+
+![调度器显示 T0099 的执行进度、整夜三条时间轨道、最近一次决策和队列](docs/images/scheduler.png)
+
+| 时间轨道 | 如何解读 |
+| --- | --- |
+| 日间初排 | 开夜前保存的基准计划，后续告警和故障不会改写它。 |
+| 实际执行 | 已发生的观测时段，可对照事件流追查中断和偏差。 |
+| 实时预测 | 基于当前条件和已知任务推演，不预设未来告警。 |
+
+打开“决策详情”查看当次候选、筛选原因与选择结果。两个页面的回放场次、进度和倍速彼此独立。**实时模式中的暂停、变速、故障注入和新建模拟夜会影响所有访问者。**
+
+## 快速启动
+
+在仓库根目录执行，需要 Docker Compose、Node.js 22.12+、npm 和 OpenSSL。三个应用容器复用同一镜像，Web 容器只读挂载本地构建的 `web/dist`。
+
+
+```bash
+if [ ! -e .env ]; then
+  (umask 077
+   echo POSTGRES_PASSWORD=$(openssl rand -hex 24)
+   echo AAOS_KEY=$(openssl rand -hex 32)) > .env
+fi
+(cd web && npm ci && npm run build)
+docker compose config -q
+docker compose build scheduler
+docker compose up -d --no-build --wait
+./ops/status.sh
+```
+
+打开 [望远镜监控](http://127.0.0.1:8080/telescope) 和 [调度器总览](http://127.0.0.1:8080/scheduler)。若当前场次已结束，可选择历史回放，或点击“新建模拟夜”生成一轮任务。
+
+默认仅监听本机。部署到可信局域网时，在 `.env` 中将 `OCS_BIND` 设为主机的局域网地址。页面免登录，能访问页面的用户都可以操作模拟环境。请勿向公网开放。部署、备份和浏览器测试见 [控制台使用说明](VISUALIZATION.md)。
 
 ## 独立运行算法
 
@@ -79,18 +150,27 @@ python examples/replay.py
 
 这两个例子只预览决策，不占用设备。需要查看函数签名、构造自己的候选队列或重放月度样表时，参阅 [ALGORITHM.md](ALGORITHM.md)。
 
-## 代码结构
+## 开发参考
 
-| 入口 | 职责 |
+四容器版通过 `OCS_LAB=/lab` 启用 [模拟运行模块](src/ocs_scheduler/lab/)。独立算法示例使用配置中的固定准备时间，模拟夜则根据当前姿态计算转向时间，两者的选源结果可能不同。
+
+<details>
+<summary>原生 AAOS 接入边界与独立 TCP 样例</summary>
+
+### 在 AAOS 中的位置
+
+| 参与方 | 负责什么 |
 | --- | --- |
-| [scheduler.py](src/ocs_scheduler/scheduler.py) | 组织一次调度，复核占用和输入，处理结果、控制和恢复。 |
-| [algorithm](src/ocs_scheduler/algorithm/) | 日间初排、实时选源、ToO 抢占和降级、续拍与重试计算。只使用传入的数据，可独立测试。 |
-| [astronomy](src/ocs_scheduler/astronomy/) | 用 Astropy 计算可观测性，估算准备、曝光和读出耗时。 |
-| [data](src/ocs_scheduler/data/) | 维护四张业务表，处理事务、占用、结果去重和进度写入。 |
-| [aaos](src/ocs_scheduler/aaos/) | 监听领任务请求、编解码报文、生成 SIU、调用台站适配端。 |
-| [models.py](src/ocs_scheduler/models.py) | 定义请求、条件、采样、派发和回报的数据结构。 |
+| 上游观测管理与告警平台 | 审批科学需求、归并重复告警，向调度服务提交普通需求或临时后随目标（ToO）。 |
+| 本仓库的调度服务 | 维护采样队列，结合现场状态和天文约束选源，返回坐标、仪器设置、单帧曝光时长和本次帧数。根据终态回报计算还差多少帧。 |
+| AAOS 站级调度服务 | 接收观测线程的领任务请求，调用外部算法，生成执行号并将任务交给观测线程。 |
+| AAOS 观测线程与设备服务 | 控制转台、圆顶和相机，保存图像，处理安全联锁和设备停止。现场始终有权拒绝或中止观测。 |
 
-## 启动调度服务
+以 AAOS `93c4bd3` 为例，观测线程在 `drivers/thread.c` 的 `__ObservationThread_cycle()` 中调用 `scheduler_get_task_by_telescope_id()`，经 RPC 到达站级服务。在 `unix_stream` 模式下，`drivers/scheduler.c` 中的 `__Scheduler_ipc_write_and_read()` 使用旧 Unix 域套接字。本版服务改为单条双向 TCP 长连接，由虚拟 AAOS 接入。原生 C 端保持原样，不能直连新协议。独立服务路径由 [handle()](src/ocs_scheduler/aaos/protocol.py) 解析请求，依次调用 [get_next_task()](src/ocs_scheduler/scheduler.py) 和 [select_next()](src/ocs_scheduler/algorithm/selector.py)，最后由 [encode()](src/ocs_scheduler/aaos/siu.py) 组装调度信息单元（SIU）或等待答复。
+
+**接入进度**　AAOS 已有领任务和内部状态上报路径。本仓库实现了调度侧接口。要连续观测，台站还需提供适配端，发送现场条件、登记执行号、核实图像并回传结果。仅接通原生领任务接口时，没有有效条件会返回 `stale_conditions`，已有派发却未收到结果时会返回 `unresolved_dispatch`。完整原生进程链和实机停稳时间仍待联调。
+
+### 启动独立调度服务
 
 浏览器版采用四容器 Compose。构建前端、配置局域网访问和启动步骤见 [VISUALIZATION.md](VISUALIZATION.md)。以下说明适用于独立的旧版 TCP 样例，请勿将它与四容器模拟夜共用数据库或状态卷。
 
@@ -106,7 +186,23 @@ ocs-scheduler simulate --host 127.0.0.1 --port 9100 --state /tmp/ocs-device
 - `conditions FILE` 更新一次现场快照。`query` 查看未结派发和抢占建议。`result FILE` 登记最终结果。输入文件使用对应消息中嵌套对象的内容。
 - [AAOS 接口说明](AAOS.md) 列出消息实例、既有能力、等待兼容方式及待联调部分。
 
-## 选源与跨夜规则
+</details>
+
+<details>
+<summary>独立算法的代码结构、选源规则与跨夜处理</summary>
+
+### 代码结构
+
+| 入口 | 职责 |
+| --- | --- |
+| [scheduler.py](src/ocs_scheduler/scheduler.py) | 组织一次调度，复核占用和输入，处理结果、控制和恢复。 |
+| [algorithm](src/ocs_scheduler/algorithm/) | 日间初排、实时选源、ToO 抢占和降级、续拍与重试计算。只使用传入的数据，可独立测试。 |
+| [astronomy](src/ocs_scheduler/astronomy/) | 用 Astropy 计算可观测性，估算准备、曝光和读出耗时。 |
+| [data](src/ocs_scheduler/data/) | 维护四张业务表，处理事务、占用、结果去重和进度写入。 |
+| [aaos](src/ocs_scheduler/aaos/) | 监听领任务请求、编解码报文、生成 SIU、调用台站适配端。 |
+| [models.py](src/ocs_scheduler/models.py) | 定义请求、条件、采样、派发和回报的数据结构。 |
+
+### 选源与跨夜规则
 
 1. 只导入已获批准的需求。每条需求展开为若干次采样。前一次完成并达到间隔后，下一次才能参加选择。同号同内容重送不重复入队。未派发的需求可递增 revision 改版。上游已归并的告警按 alert_id 去重。
 2. 白天按可行窗口最早开始、科学优先级、最晚开始和队列号初排。优先级数值越小越靠前。初排只提供参考，夜间新任务仍可加入。日间采用一分钟网格，夜间沿预计占用时段每隔至多一分钟检查一次可观测性。短窗口和临界高度需要更精细的现场验证。
@@ -123,7 +219,12 @@ ocs-scheduler simulate --host 127.0.0.1 --port 9100 --state /tmp/ocs-device
 - 默认最小高度 30°、最大大气质量 2、最小月距 45°、最大月面照明比例 1。end 可省略，L2 必填。光谱默认关闭，现场完成元件映射后才可配置对应的 modes 与 filters。
 - samples 为采样次数，nframes 为每次的帧数，实际下发只填本次还要拍的帧数。间隔按开始到开始计算，cadence_s 为秒，或传 SIU 目标管理字段 cadence（小时），不可同时填写。缺少 started_at 时用派发时刻估算。允许累计时沿用首批有效帧的起点，仪器或探测器变化会恢复整组帧数。
 
-## 目标坐标
+</details>
+
+<details>
+<summary>ICRS 坐标约定与独立指向计算</summary>
+
+### 目标坐标
 
 `load` 和 `push` 接收 ICRS 十进制度坐标，赤经 `ra` 取 [0, 360)，赤纬 `dec` 取 [−90, 90]。约定位置参考历元为 J2000.0。调度器按固定方向计算，不传播自行。上游须在提交前将其他参考系的坐标转换为 ICRS。仅凭历元 2000.0 无法判断参考系。
 
@@ -147,7 +248,12 @@ python azel_astropy.py \
 - `parallax` 为正的周年视差（mas）。距离未知时省略，只按切平面匀速模型推算自行。`radial_velocity` 单位为 km/s，远离为正，默认零，非零时须提供正视差。
 - `elevation` 是 WGS84 椭球高（米），默认零。上述选项用于独立指向计算，调度请求和 AAOS 报文未新增星表字段。
 
-## 数据库与派发记录
+</details>
+
+<details>
+<summary>业务表、派发记录与旧库升级</summary>
+
+### 数据库与派发记录
 
 | 数据表 | 写入内容 | 关联方式 |
 | --- | --- | --- |
@@ -158,9 +264,11 @@ python azel_astropy.py \
 
 同一个目标拍四次，每次五帧，会有一条需求、四条采样记录。第一次被打断且允许续拍时，第二次尝试保留原 qid，换用新的 dispatch_id 和 AAOS 执行号。确认本次设备释放才能推进进度。实际任务数据与上报事件同时提交，重复回报不会再次累计帧数。
 
-## 从 0.1 升级
+### 从 0.1 升级
 
 先备份原数据库，暂停旧服务，核对未结派发后执行 `ocs-scheduler init`。该命令也可重复运行，在原四表上增加等级、补偿、重试计数、采样起点和实际下发时间。原始需求与历史快照保留。旧优先级 100 按原默认值处理为 10，更高的旧值按 99 读取。新结果消息只接受 `actual_nframes`，同步升级发送端。未经现场核对，不能手工删除未结派发。
+
+</details>
 
 ## 验证
 
