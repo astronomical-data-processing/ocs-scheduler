@@ -1,3 +1,4 @@
+# 在推送和合并请求时启动 PostgreSQL，检查代码规范并运行测试。
 name: Tests
 on: [push, pull_request]
 permissions:

@@ -1,3 +1,4 @@
+# 为两个可视化页面提供静态资源、事件回放、实时预测和模拟控制接口。
 """LAN-only console. Static assets, incremental event stream and simulator commands."""
 
 import json
@@ -23,6 +24,7 @@ site = Site(**yaml.safe_load(Path("config/scheduler.yaml").read_text()))
 STATIC = Path("/app/public")
 
 
+# 读取数值参数并检查允许范围。
 def limit(d, key, lo, hi):
     val = float(d[key])
     if not lo <= val <= hi:
@@ -30,6 +32,7 @@ def limit(d, key, lo, hi):
     return val
 
 
+# 创建模拟夜配置、初始时钟和共享状态。
 def start(data):
     run = uuid4().hex[:12]
     epoch = datetime.fromisoformat(data["date"] + "T" + data["hour"] + ":00+08:00").timestamp()
@@ -109,6 +112,7 @@ def start(data):
     return run
 
 
+# 串行处理模拟控制指令并更新对应的观测夜状态。
 def command(d):
     with lock:
         run = active()
@@ -161,14 +165,17 @@ def command(d):
         return {"ok": True}
 
 
+# 从指定字节偏移读取增量事件，供网页继续同步。
 def tail(folder, offset):
     with (folder / "events").open("rb") as f:
         f.seek(offset)
         raw = f.read()
+    # 仅推进到最后一个换行符，正在写入的事件留到下一次读取。
     complete = raw[: raw.rfind(b"\n") + 1]
     return [json.loads(x) for x in complete.splitlines()], offset + len(complete)
 
 
+# 根据最新观测事件更新剩余时间的预测轨道。
 def predict():
     run = None
     while True:
@@ -230,10 +237,13 @@ def predict():
             logging.getLogger(__name__).exception("prediction")
 
 
+# 处理控制台页面及模拟数据的 HTTP 请求。
 class API(BaseHTTPRequestHandler):
+    # 关闭默认访问日志，避免频繁轮询刷屏。
     def log_message(self, *args):
         pass
 
+    # 按指定状态码和内容类型发送 JSON 或二进制响应。
     def respond(self, data, code=200, mime="application/json"):
         if not isinstance(data, bytes):
             data = json.dumps(data, ensure_ascii=False).encode()
@@ -245,6 +255,7 @@ class API(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    # 按请求路径返回页面资源、运行状态或事件数据。
     def do_GET(self):
         url = urlsplit(self.path)
         if url.path == "/api":
@@ -292,6 +303,7 @@ class API(BaseHTTPRequestHandler):
             )
         self.send_error(404)
 
+    # 校验控制请求并返回命令执行结果。
     def do_POST(self):
         if (
             self.path != "/api"

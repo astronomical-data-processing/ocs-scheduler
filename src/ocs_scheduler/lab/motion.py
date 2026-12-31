@@ -1,3 +1,4 @@
+# 实时选源和整夜预测共用这里的地平式机架运动、天空位置和候选评分计算。
 """Shared horizontal mount geometry, selection and isolated night projections."""
 
 from datetime import UTC, datetime, timedelta
@@ -9,11 +10,13 @@ ALT = (3.0, 1.0)
 SETTLE = 3.0
 
 
+# 根据转轴速度和加速度上限计算一次转动所需秒数。
 def axis(distance, speed, acc):
     ramp = min(speed / acc, sqrt(abs(distance) / acc))
     return ramp + abs(distance) / (acc * ramp) if ramp else 0.0
 
 
+# 按加速、匀速和减速阶段计算指定时刻的有向位移。
 def travel(distance, seconds, speed, acc):
     total = axis(distance, speed, acc)
     if seconds >= total:
@@ -24,6 +27,7 @@ def travel(distance, seconds, speed, acc):
     return (1 if distance >= 0 else -1) * (moved if seconds < total / 2 else abs(distance) - moved)
 
 
+# 逐分钟采样赤道坐标基向量与日月方向，供整夜插值。
 def sky_grid(site, start, length):
     """Sample the ICRS basis and local solar system directions once per minute."""
     import numpy as np
@@ -47,16 +51,19 @@ def sky_grid(site, start, length):
     )
 
 
+# 把赤经和赤纬转换成单位方向向量。
 @lru_cache(maxsize=4096)
 def xyz(ra, dec):
     a, b = radians(ra), radians(dec)
     return cos(b) * cos(a), cos(b) * sin(a), sin(b)
 
 
+# 计算跨越零度时两方位角之间的最短有向角差。
 def delta(a, b):
     return (b - a + 180) % 360 - 180
 
 
+# 在相邻分钟的天空采样间插值得到指定时刻的数据。
 def sky(grid, t):
     x = max(0, min(len(grid) - 1.00001, t / 60))
     i = int(x)
@@ -64,12 +71,14 @@ def sky(grid, t):
     return [v + (x - i) * (delta(v, b[k]) if k in (9, 11) else b[k] - v) for k, v in enumerate(a)]
 
 
+# 把目标赤道坐标投影为当前方位角和高度角。
 def point(row, r):
     a, b, c = xyz(r["ra"], r["dec"])
     x, y, z = (row[k] * a + row[k + 3] * b + row[k + 6] * c for k in range(3))
     return degrees(atan2(y, x)) % 360, degrees(atan2(z, sqrt(x * x + y * y)))
 
 
+# 迭代估算望远镜到达移动目标时的指向和双轴转向耗时。
 def slew(grid, t, pose, r):
     s = 0
     for _ in range(4):
@@ -79,6 +88,7 @@ def slew(grid, t, pose, r):
     return {"origin": pose, "delta": [da, dh], "slew": s, "settle": SETTLE}
 
 
+# 求出望远镜在转向途中或跟踪目标时的指向。
 def position(grid, job, t):
     p = job["motion"]
     elapsed = t - job["start"]
@@ -90,6 +100,7 @@ def position(grid, job, t):
     ]
 
 
+# 估算目标占用时间，检查整段观测约束并记录淘汰原因。
 def inspect(cfg, r, t, pose, cloud):
     grid = cfg["sky"]
     m = slew(grid, t, pose, r)
@@ -136,14 +147,17 @@ def inspect(cfg, r, t, pose, cloud):
     }
 
 
+# 按告警等级和预留窗口筛选目标，对上游前 N 个合格普通源加权评分。
 def choose(cfg, items, t, pose, cloud=5):
     rows = {}
 
+    # 缓存本轮对单个目标的检查结果，避免重复计算。
     def measure(r):
         if r["id"] not in rows:
             rows[r["id"]] = inspect(cfg, r, t, pose, cloud)
         return rows[r["id"]]
 
+    # 紧急目标一旦满足条件就立即返回，避免等待整批普通源的评分。
     for level in ("L0", "L1"):
         for r in items:
             if r["level"] == level and not measure(r)["why"]:
@@ -162,6 +176,7 @@ def choose(cfg, items, t, pose, cloud=5):
             continue
         end = t + a["span"]
         last = r
+        # 试排每个 L2 时计入等待下一轮询的时间和从上一目标转向的开销。
         for limited in timed:
             end = poll_time(cfg, end)
             nxt = inspect(cfg, limited, end, point(sky(cfg["sky"], end), last), cloud)
@@ -178,6 +193,7 @@ def choose(cfg, items, t, pose, cloud=5):
         weights = cfg.get(
             "weights", {"order": 0.35, "slew": 0.25, "urgency": 0.25, "quality": 0.15}
         )
+        # 顺序分取决于通过检查后的候选位置，科学优先级已由上游排序体现。
         for i, r in enumerate(pool):
             a = rows[r["id"]]
             factors = {
@@ -193,11 +209,13 @@ def choose(cfg, items, t, pose, cloud=5):
     return None, rows, "无可执行任务"
 
 
+# 把模拟时间向上对齐到最近的轮询时刻。
 def poll_time(cfg, t):
     interval = cfg.get("poll_s", 60)
     return ceil(t / interval) * interval
 
 
+# 逐个轮询时刻模拟后续选源，生成预测轨道上的任务块。
 def project(cfg, items, t, pose, cloud=5):
     t = poll_time(cfg, t)
     pending = list(items)

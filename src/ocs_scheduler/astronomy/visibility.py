@@ -1,3 +1,4 @@
+# 检查整个观测时段的目标高度、大气质量和日月限制。
 """Sample the full interval, sharing vectorized sky calculations across a planning grid."""
 
 from datetime import datetime, timedelta
@@ -17,6 +18,7 @@ iers.conf.auto_download = False
 iers.conf.auto_max_age = None
 
 
+# 缓存同一站点和采样时刻的地平坐标系及日月位置。
 @lru_cache(maxsize=64)
 def _sky(site: Site, times: tuple[datetime, ...], moon: bool):
     location = EarthLocation.from_geodetic(
@@ -31,6 +33,7 @@ def _sky(site: Site, times: tuple[datetime, ...], moon: bool):
     )
 
 
+# 逐个采样点判断目标是否满足全部天文限制。
 def visible_points(request: ObservationRequest, site: Site, times: tuple[datetime, ...]):
     frame, sun, moon = _sky(site, times, request.min_moon_sep > 0 or request.max_moon_phase < 1)
     target = icrs_target(request.ra, request.dec).transform_to(frame)
@@ -52,6 +55,7 @@ def visible_points(request: ObservationRequest, site: Site, times: tuple[datetim
     return np.asarray(ok)
 
 
+# 对包含起止时刻的观测区间采样，要求所有采样点均可观测。
 def visible(request: ObservationRequest, site: Site, start: datetime, span: timedelta) -> bool:
     n = max(1, ceil(span.total_seconds() / 60))
     times = tuple(start + span * i / n for i in range(n + 1))

@@ -1,7 +1,6 @@
-"""Pure scheduling API. All timing, telescope state and candidates come from the caller."""
+"""调度算法包的公共入口，统一导出选源、观测夜管理和任务结算函数。时间、设备状态和候选任务由调用方提供。"""
 
 from .lifecycle import demotions, night
-from .planner import prepare_night
 from .progress import frames_left, settle
 from .selector import select_next
 from .too import control_advice
@@ -11,7 +10,6 @@ __all__ = [
     "demotions",
     "frames_left",
     "night",
-    "prepare_night",
     "select_next",
     "settle",
 ]

@@ -1,5 +1,7 @@
 # 单台望远镜调度算法
 
+本文介绍独立队列和离线回放。四容器轮询模式的上游顺序、候选筛选和评分规则见 [VISUALIZATION.md](VISUALIZATION.md#数据库输入)。
+
 使用 Python 3.11 或更高版本。从 GitHub 克隆仓库后，在根目录执行 `python -m pip install -e '.[dev]'`。如果使用独立压缩包，则在解压目录执行 `python -m pip install -r requirements.txt`。
 
 ```bash
@@ -15,7 +17,6 @@ python -m pytest -q tests/test_selector.py tests/test_algorithm.py
 
 | 函数 | 调用时机 | 输入与返回 |
 | --- | --- | --- |
-| prepare_night | 白天初排 | 采样、站点、起止时间 → 按初排次序排列的 qid 与最晚可行起点 |
 | select_next | 望远镜询问时 | 候选采样列表、ObservationContext → Decision，内含选中项或等待时刻 |
 | control_advice | 告警到达或条件变化时 | 候选、上下文、在途派发 → 唤醒、中断建议或空值 |
 | settle | 执行结束后 | 原采样、已核验结果、派发时间、当前时间、站点 → 剩余帧、重试次数、状态与下一采样起点 |
@@ -43,7 +44,6 @@ else:
 ```bash
 python -m examples.month_replay optical_observation_plan_1month_v1.csv all.csv
 python -m examples.month_replay optical_observation_plan_1month_v1.csv image.csv --imaging-only
-python -m examples.month_replay optical_observation_plan_1month_v1.csv window.csv --window-order
 ```
 
-脚本只适用于项目中的 ICRS 单采样 CSV（位置参考历元 J2000.0）。按样表提供的模式、元件和太阳高度上限模拟设备能力。每行独立，按 OBS_DATE 分夜，当地 18 点至次日 8 点，云量为零，假设全部成功且无其他开销。无候选时 600 秒后再问。输出 qid 为不含表头的原始行号，start_utc 和 end_utc 表示包含准备与读出的模拟占用时段。最后一项实验使用一分钟网格预估最晚可开拍时间，按该时间重排同级输入，保留正式服务的调度实现。不能把离线排入率视为实际完成率。
+脚本只适用于项目中的 ICRS 单采样 CSV（位置参考历元 J2000.0）。按样表提供的模式、元件和太阳高度上限模拟设备能力。每行独立，按 OBS_DATE 分夜，当地 18 点至次日 8 点，云量为零，假设全部成功且无其他开销。无候选时 600 秒后再问。输出 qid 为不含表头的原始行号，start_utc 和 end_utc 表示包含准备与读出的模拟占用时段。不能把离线排入率视为实际完成率。

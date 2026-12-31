@@ -1,3 +1,4 @@
+# 实现 AAOS 定时轮询入口，在数据库事务中完成实时选源与派发。
 """Live single-station adapter. PostgreSQL owns dispatch identity and settlement."""
 
 from datetime import UTC, datetime, timedelta
@@ -13,10 +14,13 @@ from .store import ROOT, active, event, now, read
 from .upstream import normalize, request
 
 
+# 管理当前模拟夜的调度上下文与轮询请求。
 class Live:
+    # 保存站点配置和数据库连接信息。
     def __init__(self, site, dsn):
         self.site, self.dsn = site, dsn
 
+    # 核对观测夜，绑定台站连接并载入上游冻结的目标顺序。
     def session(self, run, peer):
         if active() != run:
             raise ValueError("obsolete night")
@@ -39,12 +43,15 @@ class Live:
             for r in rows:
                 repo.ingest(request(self.cfg, r), self.clock())
 
+    # 把本夜已过秒数换算为绝对观测时间。
     def clock(self):
         return self.base + timedelta(seconds=self.elapsed())
 
+    # 读取共享时钟，返回自开夜以来的模拟秒数。
     def elapsed(self):
         return now(read(self.folder / "control"))
 
+    # 读取候选队列并生成与之逐项对应的评分输入。
     def items(self, repo):
         items = repo.candidates()
         rows = []
@@ -52,6 +59,7 @@ class Live:
             rows.append(self.record(item))
         return items, rows
 
+    # 把队列项转换为包含时间窗口、约束和上游顺序的目标记录。
     def record(self, item):
         r = item.request
         return {
@@ -74,6 +82,7 @@ class Live:
             "order": self.orders.get(r.request_id, 999999),
         }
 
+    # 读取未处理的 ToO 告警，校验入队并记录处理结果。
     def ingest_alerts(self, repo, at):
 
         repo.cur.execute(
@@ -101,6 +110,7 @@ class Live:
             )
         return accepted
 
+    # 处理一次轮询，核对在途任务和回报，再决定继续、提示 L0、等待或派发。
     def dispatch(self, msg):
         header = msg["GENERAL-INFO"]
         if (
@@ -126,6 +136,7 @@ class Live:
         ctx = ObservationContext(site=self.scheduler.site, conditions=c, now=at)
         audit = None
         with self.scheduler.db.transaction() as repo:
+            # 先登记回执，再结算同一轮询携带的结果，最后判断能否派发新任务。
             if receipt := msg.get("receipt"):
                 d, ident = receipt["dispatch_id"], receipt["task_id"]
                 previous = repo.lookup(d)
@@ -143,6 +154,7 @@ class Live:
             if task and current and task.dispatch_id == current["dispatch_id"]:
                 answer = {"OCS": {"action": "CONTINUE"}}
                 why = why or "busy"
+                # 按下次轮询的时间和预计指向检查 L0，由 AAOS 决定是否中断。
                 future = msg["next_poll"]
                 if (
                     why == "busy"
@@ -183,6 +195,7 @@ class Live:
                     why = why or "dispatch_expired"
                 else:
                     answer = encode(task, ctx.site) | {"record": r}
+            # 双方对在途任务的记录不一致时，暂停新派发以免重复占用设备。
             elif task or current:
                 why = "unresolved_dispatch"
             elif msg.get("closing") or t >= self.cfg["duration"]:

@@ -1,3 +1,4 @@
+# 核对模拟夜的机架运动、天空插值、选源和事件记录。
 from datetime import UTC, datetime
 
 import pytest
@@ -8,6 +9,7 @@ from ocs_scheduler.lab.store import alerts, event
 from ocs_scheduler.lab.web import tail
 
 
+# 检查转轴加减速轨迹与转向耗时。
 def test_mount():
     assert axis(2, 5, 2) == 2
     assert axis(100, 5, 2) == 22.5
@@ -16,6 +18,7 @@ def test_mount():
     assert travel(100, 100, 5, 2) == 100
 
 
+# 核对天空采样和插值所得的指向。
 def test_grid(site):
     dt = datetime(2026, 12, 14, 14, 0, tzinfo=UTC)
     grid = sky_grid(site, dt.timestamp(), 300)
@@ -24,6 +27,7 @@ def test_grid(site):
     assert (a, h) == pytest.approx(expected, abs=0.03)
 
 
+# 检查同优先级目标的转向选择和紧急告警优先处理。
 def test_tied_priority_and_urgent_short_circuit():
     # Identity basis. All three targets are above the horizon.
     cfg = {
@@ -64,6 +68,7 @@ def test_tied_priority_and_urgent_short_circuit():
     assert len(tasks) == 2
 
 
+# 验证随机告警可复现且事件能按偏移增量读取。
 def test_events_and_seed(tmp_path):
     assert alerts({"rates": [0] * 3, "seed": 1, "duration": 3600}) == []
     cfg = {"rates": [1, 2, 3], "seed": 11, "duration": 36000}

@@ -1,3 +1,4 @@
+# 接收数据库上游输入，并为模拟夜提供有序普通源和告警。
 """Simulated producer. Runs independently of AAOS, including during link loss."""
 
 import logging
@@ -12,6 +13,7 @@ from ..models import ObservationRequest
 from .store import ROOT, active, alerts, iso, now, read, target, write
 
 
+# 把目标记录中的相对时间和观测参数转换为标准观测请求。
 def request(cfg, r):
     return ObservationRequest(
         request_id=r["id"],
@@ -35,6 +37,7 @@ def request(cfg, r):
     )
 
 
+# 准备本夜的有序目标列表并将顺序冻结到数据库。
 def prepare(dsn, cfg, site):
     run = cfg["run"]
     batch = cfg["batch"] or run
@@ -68,6 +71,7 @@ def prepare(dsn, cfg, site):
         return cur.fetchone()["items"]
 
 
+# 校验上游目标字段和观测能力限制，统一记录格式。
 def normalize(cfg, raw, site):
     if not isinstance(raw, dict):
         raise TypeError("目标格式错误")
@@ -102,6 +106,7 @@ def normalize(cfg, raw, site):
     }
 
 
+# 跟踪观测夜切换并将模拟目标及到时的告警送入数据库。
 def produce(dsn, site):
     run = None
     while True:

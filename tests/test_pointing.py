@@ -1,3 +1,4 @@
+# 用参考坐标、边界输入和命令行样例验证天文指向计算。
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -7,6 +8,7 @@ from ocs_scheduler.astronomy.pointing import radec_to_altaz
 NOON = datetime(2000, 1, 1, 12, tzinfo=UTC)
 
 
+# 核对典型天球位置对应的地平几何关系。
 @pytest.mark.parametrize(
     "ra, lon, az, alt",
     [
@@ -24,6 +26,7 @@ def test_sky_geometry(ra, lon, az, alt):
     assert actual_alt == pytest.approx(alt, abs=0.05)
 
 
+# 验证不同时区表示的同一时刻得到一致指向。
 def test_same_instant():
     local = NOON.astimezone(timezone(timedelta(hours=8)))
     assert radec_to_altaz(90, 10, 120, 40, local) == pytest.approx(
@@ -31,6 +34,7 @@ def test_same_instant():
     )
 
 
+# 检查无效的指向计算输入会被拒绝。
 @pytest.mark.parametrize(
     "args",
     [
@@ -46,6 +50,7 @@ def test_invalid_input(args):
         radec_to_altaz(*args)
 
 
+# 确认可见性判断与指向计算采用相同的 ICRS 坐标。
 def test_visibility_and_pointing_use_icrs(req, site, now):
     from astropy import units as u
     from astropy.coordinates import ICRS, AltAz, EarthLocation
@@ -68,6 +73,7 @@ def test_visibility_and_pointing_use_icrs(req, site, now):
         assert visible_points(target, site, (now,)).tolist() == [visible]
 
 
+# 用 ERFA 独立核对从星表位置到观测方向的转换。
 @pytest.mark.parametrize(
     "pm,px,rv",
     [(1000, 500, -140), (0, 500, 0), (1000, None, 0)],
@@ -120,6 +126,7 @@ def test_catalog_to_observed_against_erfa(pm, px, rv):
     assert actual == pytest.approx((degrees(az), 90 - degrees(zd)), abs=0.2 / 3600000)
 
 
+# 验证星表参考历元和站点海拔对指向计算的处理。
 def test_reference_epoch_and_site_height():
     from astropy import units as u
     from astropy.coordinates import ICRS, AltAz, EarthLocation
@@ -133,6 +140,7 @@ def test_reference_epoch_and_site_height():
     assert actual == pytest.approx((ref.az.deg, ref.alt.deg), abs=1e-10)
 
 
+# 检查不合法的星表参数会被拒绝。
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -149,6 +157,7 @@ def test_invalid_catalog(kwargs):
         radec_to_altaz(90, 10, 120, 40, NOON, **kwargs)
 
 
+# 核对火星接近西方地平线时的方位和高度。
 def test_mars_near_western_horizon():
     from ocs_scheduler.astronomy.pointing import mars_to_altaz
 
@@ -159,6 +168,7 @@ def test_mars_near_western_horizon():
     assert mars_to_altaz(120, 40, when - timedelta(minutes=1), elevation=4200)[1] > 0
 
 
+# 从命令行调用指向工具并检查输出。
 def test_azel_cli(monkeypatch, capsys):
     from ocs_scheduler.astronomy.pointing import main
 

@@ -1,8 +1,12 @@
+// 望远镜与调度器共用的页面入口，负责实时同步、独立回放、状态展示和模拟控制。
 import "./style.css";
 import { scene, colors, grid, point, pose } from "./sky";
+// 按 CSS 选择器获取首个匹配元素。
 const $ = (q) => document.querySelector(q),
+  // 按编号获取页面元素。
   el = (id) => document.getElementById(id);
 const scope = location.pathname != "/scheduler";
+// 按调度等级配色生成目标标签。
 const tag = (l) =>
   '<span class="tag" style="color:' +
   colors[l] +
@@ -17,8 +21,10 @@ const label = {
   slew: "转向失败",
   clear: "全部恢复",
 };
+// 生成打开指定操作弹窗的按钮。
 const buttons = (op, name) =>
   '<button data-modal="' + op + '">' + name + "</button>";
+// 创建带标题、附加控件和内容容器的面板。
 const panel = (title, id, extra = "", cls = "pad") =>
   '<section class="panel"><div class="bar"><h2>' +
   title +
@@ -29,11 +35,15 @@ const panel = (title, id, extra = "", cls = "pad") =>
   '" class="' +
   cls +
   '"></div></section>';
+// 生成指标名称与数值的展示块。
 const kv = (name, val) =>
   '<div><span class="label">' + name + "</span><b>" + val + "</b></div>";
+// 把两项内容放在同一行的左右两端。
 const pair = (a, b) =>
   '<div class="row"><span>' + a + "</span><span>" + b + "</span></div>";
+// 以两位小数显示角度。
 const degree = (x) => x.toFixed(2) + "°";
+// 将比例换算为百分数并限制在 0 到 100 之间。
 const percentage = (x) => Math.max(0, Math.min(100, x * 100));
 const names = {
   weighted: "普通源加权评分",
@@ -46,6 +56,7 @@ const names = {
   unsafe_or_manual: "安全联锁",
   stale_conditions: "条件过期",
 };
+// 将决策原因翻译为中文，未知原因保留原文。
 const desc = (v) => names[v] || v;
 const levels = Object.keys(colors).slice(0, 4);
 const header = ["望远镜监控", "调度器总览"][+!scope];
@@ -120,11 +131,13 @@ let lastSpeed = 10,
   active = "",
   lastOk = 0,
   busy = false;
+// 从最近同步点推算实时进度，最多外推两秒并限制在本夜内。
 const liveTime = () =>
   Math.min(
     cfg.duration,
     serverAt + Math.min(2, (performance.now() - wall) / 1000) * rate,
   );
+// 返回当前页面的显示时间，独立回放不能超过已同步的进度。
 const time = () =>
   replay
     ? Math.min(
@@ -132,10 +145,12 @@ const time = () =>
         pos + (playing ? ((performance.now() - cursor) / 1000) * speed : 0),
       )
     : liveTime();
+// 将开夜后的秒数格式化为北京时间，可省略秒数。
 const fmt = (t, short = false) =>
   new Date((cfg.epoch + t + 8 * 3600) * 1000)
     .toISOString()
     .slice(11, short ? 16 : 19);
+// 同步回放与实时模式的按钮、倍率和控制权限。
 function syncMode() {
   el("live").className = replay ? "" : "on";
   el("replay").className = replay ? "on" : "";
@@ -156,6 +171,7 @@ function syncMode() {
     )
     .forEach((b) => (b.disabled = replay));
 }
+// 将本页回放定位到指定时刻并设置播放状态。
 function seek(t, go = false) {
   replay = true;
   historyRun = run;
@@ -165,8 +181,11 @@ function seek(t, go = false) {
   syncMode();
   stamp = null;
 }
+// 拖动时间轴时切换到本页回放。
 el("seek").oninput = (e) => seek(e.target.value);
+// 从当前显示时刻开始回放。
 el("replay").onclick = () => seek(time());
+// 退出回放并重新拉取活动观测夜的数据。
 el("live").onclick = () => {
   replay = false;
   if (active !== run) offset = 0;
@@ -175,6 +194,7 @@ el("live").onclick = () => {
   syncMode();
   poll();
 };
+// 切换历史观测夜时重置播放位置和事件偏移。
 el("runs").onchange = (e) => {
   historyRun = e.target.value;
   pos = 0;
@@ -182,10 +202,12 @@ el("runs").onchange = (e) => {
   offset = 0;
   poll();
 };
+// 在回放时控制本页播放，在实时模式下控制全局模拟时钟。
 el("play").onclick = () =>
   replay
     ? seek(time(), !playing)
     : command({ op: "rate", value: rate ? 0 : +el("speed").value });
+// 改变倍率时保持回放位置连续，实时模式下向服务器提交倍率。
 el("speed").onchange = (e) => {
   const v = +e.target.value;
   if (replay) {
@@ -194,11 +216,13 @@ el("speed").onchange = (e) => {
     syncMode();
   } else command({ op: "rate", value: v });
 };
+// 短暂显示操作结果或通信错误。
 function notice(msg) {
   el("notice").textContent = msg;
   clearTimeout(notice.timer);
   notice.timer = setTimeout(() => (el("notice").textContent = ""), 4000);
 }
+// 提交模拟控制命令并处理服务器反馈。
 async function command(payload) {
   if (replay || busy) return;
   busy = true;
@@ -225,6 +249,7 @@ async function command(payload) {
   }
 }
 let polling = false;
+// 按事件偏移增量同步所选观测夜，避免重复发起请求。
 async function poll() {
   if (polling) return;
   polling = true;
@@ -276,11 +301,14 @@ async function poll() {
     polling = false;
   }
 }
+// 仅用指定时刻及之前的事件重建任务、设备和调度状态。
 function snapshot(t) {
   const past = events.filter((e) => e.t <= t);
   if (stamp === past.length) return;
   stamp = past.length;
+  // 筛选指定类型的历史事件。
   const by = (k) => past.filter((e) => e.kind === k),
+    // 取得该类型最近发生的一条事件。
     last = (k) => past.findLast((e) => e.kind === k);
   const jobs = by("job").map((e) => e.job),
     finished = by("finish"),
@@ -322,6 +350,7 @@ function snapshot(t) {
   };
   drawStatic();
 }
+// 把事件类型和相关参数转换为记录列表中的说明。
 const eventName = (e) =>
   ({
     poll: "轮询 · " + e.action,
@@ -343,6 +372,7 @@ const eventName = (e) =>
       cloud: "云量 " + e.value + "%",
     }[e.op],
   })[e.kind];
+// 汇总本轮候选数量、选中目标和决策依据。
 function rowInfo(d) {
   const a = Object.values(d.details),
     n = a.filter((v) => !v.why).length;
@@ -359,6 +389,7 @@ function rowInfo(d) {
     "</small>"
   );
 }
+// 按上游顺序生成队列表，可切换为单次决策的完整明细。
 function table(d, all = false) {
   const completed = new Map(s.finished.map((e) => [e.id, e.result]));
   const filter = all ? "全部" : el("filter").value;
@@ -369,6 +400,7 @@ function table(d, all = false) {
   return (
     "<table><thead><tr><th>目标</th><th>等级</th><th>上游排名</th><th>最晚开始</th><th>转向</th><th>耗时</th><th>判断</th></tr></thead><tbody>" +
     list
+      // 合并目标的执行结果和候选检查信息，生成表格行。
       .map((r) => {
         const a = d?.details[r.id],
           done = !all && s.done.has(r.id);
@@ -423,6 +455,7 @@ function table(d, all = false) {
     "</tbody></table>"
   );
 }
+// 生成普通源候选的分项评分与总分表。
 function scores(d) {
   const rows = Object.values(d?.details ?? {})
     .filter((a) => a.factors)
@@ -471,6 +504,7 @@ function scores(d) {
     "</tbody></table>"
   );
 }
+// 事件集合变化时重绘记录、队列和时间轴等面板。
 function drawStatic() {
   const { past, decision: d, job: j, items, jobs, ends, done } = s;
   el("feed").innerHTML = past
@@ -529,6 +563,7 @@ function drawStatic() {
     end: ends.get(x.dispatch) ?? x.end,
     open: !ends.has(x.dispatch),
   }));
+  // 按任务起止时间绘制一条观测轨道。
   const track = (label, rows, opacity) =>
     '<div class="rail"><label>' +
     label +
@@ -597,7 +632,9 @@ function drawStatic() {
     "</tbody></table>";
 }
 if (!scope)
+  // 筛选条件变化时只刷新目标列表。
   el("filter").onchange = () => (el("queue").innerHTML = table(s.decision));
+// 按当前页面时间更新观测进度、设备读数和时间指针。
 function render() {
   if (!cfg) return;
   const t = time();
@@ -705,13 +742,16 @@ if (scope) scene(el("view"), () => s, showTarget);
 setInterval(poll, 550);
 setInterval(render, 150);
 poll();
+// 设置详情窗口的标题、内容和宽度并打开窗口。
 function open(title, body, wide = false) {
   el("panel").className = wide ? "wide" : "";
   $("#panel h2").textContent = title;
   el("content").innerHTML = body;
   if (!el("panel").open) el("panel").showModal();
 }
+// 关闭当前详情窗口。
 el("close").onclick = () => el("panel").close();
+// 显示所选目标的参数、观测状态和调度依据。
 function showTarget(id) {
   const r = s.items.find((r) => r.id === id);
   if (!r) return;
@@ -742,15 +782,18 @@ function showTarget(id) {
       (!replay ? '<button id="injectTarget">用该坐标注入 ToO</button>' : ""),
   );
   if (el("injectTarget"))
+    // 把当前目标的赤经和赤纬填入 ToO 表单。
     el("injectTarget").onclick = () => {
       form("alert");
       $("#content [name=ra]").value = r.ra;
       $("#content [name=dec]").value = r.dec;
     };
 }
+// 汇总本轮淘汰原因并展示候选评分和选择结果。
 function decision(d) {
   if (!d) return notice("尚无决策记录");
   const counts = {};
+  // 按未通过检查的原因统计目标数。
   Object.values(d.details).forEach((a) => {
     if (a.why) counts[a.why] = (counts[a.why] || 0) + 1;
   });
@@ -775,6 +818,7 @@ function decision(d) {
     true,
   );
 }
+// 根据操作类型生成新建观测夜、注入告警或故障控制界面。
 function form(op) {
   if (op === "decision") return decision(s.decision);
   if (replay || !cfg) return;
@@ -810,10 +854,12 @@ function form(op) {
             '" id="cloud">',
         ),
     );
+    // 将调整后的云量同步给模拟器。
     el("cloud").onchange = (e) =>
       command({ op: "cloud", value: e.target.value });
     return;
   }
+  // 生成带默认值和范围限制的表单字段。
   const field = (k, title, v, min, max, type = "number") =>
     "<label>" +
     title +
@@ -859,6 +905,7 @@ function form(op) {
       (fresh ? "生成任务并启动" : "注入告警") +
       "</button></form>",
   );
+  // 收集弹窗表单参数并提交对应操作。
   $("#content form").onsubmit = async (e) => {
     e.preventDefault();
     const data = Object.fromEntries(new FormData(e.target));
@@ -872,6 +919,7 @@ function form(op) {
     if (el("panel").open) e.submitter.disabled = false;
   };
 }
+// 统一处理动态生成的按钮、任务和事件记录的点击操作。
 document.addEventListener("click", (e) => {
   const item = e.target.closest(
     "[data-id],[data-modal],[data-event],[data-fault]",

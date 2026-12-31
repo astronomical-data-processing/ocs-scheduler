@@ -1,12 +1,15 @@
+# 检查 PostgreSQL 事务中的派发、恢复和进度结算。
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
 import pytest
 
+from ocs_scheduler.data.database import read_task
 from ocs_scheduler.models import Task, TaskResult
 from ocs_scheduler.scheduler import Scheduler
 
 
+# 为指定派发构造可覆盖字段的执行回报。
 def result(task, now, **changes):
     return TaskResult(
         **(
@@ -24,16 +27,22 @@ def result(task, now, **changes):
     )
 
 
+# 验证并发请求只产生一次派发，重启后仍能恢复并结算。
 def test_concurrent_and_recovery(scheduler, req, now):
     s = scheduler
     assert s.submit([req]) == 1
     assert s.submit([req]) == 0
     with pytest.raises(ValueError):
         s.submit([req.model_copy(update={"priority": 5})])
-    assert len(s.prepare_night(now, req.end)) == 4
+    with s.db.transaction() as repo:
+        assert [i.sample for i in repo.candidates()] == [1]
     with ThreadPoolExecutor(2) as pool:
         decisions = list(pool.map(s.get_next_task, ["R1", "R2"]))
     (task,) = [d for d in decisions if isinstance(d, Task)]
+    snapshot = task.model_dump(mode="json")
+    snapshot["item"].update(planned_order=1, planned_latest=now.isoformat())
+    assert read_task(snapshot) == task
+    assert snapshot["item"]["planned_order"] == 1
     restarted = Scheduler(s.site, s.db, s.clock)
     assert restarted.get_next_task().reason == "unresolved_dispatch"
     for change in ({"actual_nframes": 6}, {"released": False}, {"actual_nframes": 3}):
@@ -54,6 +63,7 @@ def test_concurrent_and_recovery(scheduler, req, now):
     assert restarted.get_next_task().item.sample == 2
 
 
+# 检查抢占后续拍的剩余帧数与状态。
 @pytest.mark.parametrize(("allow", "remaining"), [(True, 2), (False, 5)])
 def test_preempt_and_resume(scheduler, now, req, allow, remaining):
     s = scheduler
@@ -73,6 +83,7 @@ def test_preempt_and_resume(scheduler, now, req, allow, remaining):
     assert resumed.dispatch_id != first.dispatch_id
 
 
+# 模拟启动前回复丢失，检查任务能否正确恢复。
 def test_reply_lost_before_start(scheduler, req, now):
     s = scheduler
     s.submit([req])
@@ -87,6 +98,7 @@ def test_reply_lost_before_start(scheduler, req, now):
     assert s.get_next_task().item.remaining == 5
 
 
+# 检查服务重启后对过期设备状态的处理。
 def test_restart_and_stale_telemetry(scheduler, req, state, now):
     s = scheduler
     s.submit([req])
@@ -98,6 +110,7 @@ def test_restart_and_stale_telemetry(scheduler, req, state, now):
     assert s.get_next_task().reason == "unsafe_or_manual"
 
 
+# 比较数据库服务与纯算法在相同条件下的选源结果。
 def test_service_matches_pure_selection(scheduler, now, req, state):
     from ocs_scheduler.algorithm import select_next
     from ocs_scheduler.models import ObservationContext

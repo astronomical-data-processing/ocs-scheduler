@@ -1,3 +1,4 @@
+# 通过离线快照和随机队列核对独立调度算法。
 """Offline cases and independent scheduling oracles. No AAOS or DB imports."""
 
 from datetime import timedelta
@@ -13,6 +14,7 @@ from ocs_scheduler.models import ObservationContext, Task, TaskResult
 ROOT = Path(__file__).resolve().parents[1]
 
 
+# 验证公开快照入口的选源结果。
 def test_public_snapshot(site):
     snap = Snapshot.model_validate_json((ROOT / "examples/snapshot.json").read_bytes())
     assert evaluate(snap, site) == {
@@ -33,6 +35,7 @@ def test_public_snapshot(site):
     )
 
 
+# 确认非法候选集合在决策前被拒绝。
 def test_snapshot_rejects_invalid_candidates(item, now, state):
     for items in (
         [item, item],
@@ -43,6 +46,7 @@ def test_snapshot_rejects_invalid_candidates(item, now, state):
             Snapshot(items=items, now=now, conditions=state)
 
 
+# 检查抢占后部分曝光成果的保留规则。
 def test_preemption_and_partial_stack(now, item, state, site):
     task = Task(dispatch_id="D17", item=item)
     urgent = item.model_copy(
@@ -79,6 +83,7 @@ def test_preemption_and_partial_stack(now, item, state, site):
     assert (answer["nframes"], answer["duration_s"]) == (2, 168)
 
 
+# 验证观测夜切换及告警逐夜降级。
 def test_overnight(now, site):
     first = night(now, site)
     assert list(demotions("L0", first, first + timedelta(days=3))) == [
@@ -88,6 +93,7 @@ def test_overnight(now, site):
     assert not list(demotions("L2", first, first + timedelta(days=3)))
 
 
+# 用固定种子的随机队列与独立计算的期望结果比对。
 def test_seeded_queues(monkeypatch, now, site, state, item):
     """Compare with forward completion times, independent of backward reservation logic."""
     rng = Random(20261220)
@@ -113,6 +119,7 @@ def test_seeded_queues(monkeypatch, now, site, state, item):
             batch.append(item.model_copy(update={"qid": qid, "request": r, "remaining": n}))
         rng.shuffle(batch)
 
+        # 按样例准备和读出开销估算剩余时长。
         def span(i):
             return timedelta(seconds=40 + 64 * i.remaining)
 
@@ -126,6 +133,7 @@ def test_seeded_queues(monkeypatch, now, site, state, item):
             key=lambda i: (i.request.end, i.request.priority, i.qid),
         )
 
+        # 检查先执行普通源后是否仍有足够时间完成全部 L2。
         def fits(i, jobs=limited):
             finish = now + span(i)
             for job in jobs:
@@ -134,6 +142,7 @@ def test_seeded_queues(monkeypatch, now, site, state, item):
                     return False
             return True
 
+        # 根据优先级和剩余窗口计算对照排序键。
         def score(i):
             latest = i.request.end - span(i)
             return (min(i.request.priority, (latest - now) // timedelta(minutes=10)), latest, i.qid)

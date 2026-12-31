@@ -1,3 +1,4 @@
+# 模拟地平式望远镜的观测、定时轮询和断线后结果补报。
 """Virtual AAOS. Keep advancing the axes and detector even with TCP down."""
 
 import logging
@@ -15,6 +16,7 @@ from .store import ROOT, active, event, iso, now, read, write
 log = logging.getLogger(__name__)
 
 
+# 收到 L0 通知后判断当前帧能否在下次轮询前读完，不再开始新曝光。
 def stop_frame(job, t, deadline, readout):
     """Last frame we can read before the next slot. Never begin another exposure."""
     first = job["start"] + job["motion"]["slew"] + job["motion"]["settle"]
@@ -25,7 +27,9 @@ def stop_frame(job, t, deadline, readout):
     return min(job["r"]["nframes"], done + int(first + (done + 1) * step <= deadline))
 
 
+# 维护单个模拟夜的设备状态、执行进度和调度连接。
 class Instrument:
+    # 加载该夜配置和持久化的设备进度。
     def __init__(self, site, args, run):
         self.site, self.args = site, args
         self.folder = ROOT / run
@@ -38,10 +42,12 @@ class Instrument:
         self.backoff = 1
         self.connected = None
 
+    # 合并状态变化并保存，供断线或进程重启后恢复。
     def save(self, **fields):
         self.s.update(fields)
         write(self.path, self.s)
 
+    # 应答任务结果和曝光参数查询，拒绝推送式控制指令。
     def callback(self, msg):
         job = self.s.get("job")
         op = msg["GENERAL-INFO"]["operate"]
@@ -55,6 +61,7 @@ class Instrument:
             return {"exptime": 60, "nframes": 1}
         raise ValueError("polling station does not accept push control")
 
+    # 建立到调度器的 TCP 连接并完成会话握手。
     def connect(self):
         sock = socket.create_connection((self.args.host, self.args.port), timeout=3)
         try:
@@ -78,6 +85,7 @@ class Instrument:
             sock.close()
             raise
 
+    # 封装 AAOS 操作及望远镜标识并等待调度器回复。
     def rpc(self, op, **fields):
         header = {"operate": op}
         if op == "poll":
@@ -92,6 +100,7 @@ class Instrument:
         )
         return reply
 
+    # 按模拟时间推进转向和曝光，处理故障、中断与完成。
     def advance(self, t, c):
         j = self.s.get("job")
         faults = c["faults"]
@@ -137,6 +146,7 @@ class Instrument:
             self.save(result=result)
             event(self.folder, t, "finish", id=r["id"], result=result, pose=self.s["pose"])
 
+    # 在轮询时刻同步设备状态和结果，处理新任务或 L0 提示。
     def network(self, t, c):
         s = self.s
         closing = c.get("closing") or t >= c["duration"]
@@ -249,6 +259,7 @@ class Instrument:
         self.save(job=job, frames=0, result=None, inquiry=None)
         event(self.folder, n, "job", job=job)
 
+    # 在本观测夜内持续推进设备并维护网络连接。
     def loop(self):
         while active() == self.cfg["run"]:
             Path("/tmp/online").touch()
@@ -296,6 +307,7 @@ class Instrument:
             self.peer.close()
 
 
+# 跟踪当前观测夜，切换时为新一夜启动对应的虚拟设备。
 def run(site, args):
     while True:
         run_id = active()

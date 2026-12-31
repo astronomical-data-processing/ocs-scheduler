@@ -1,3 +1,4 @@
+/* 两个控制台共用的深色主题、布局和响应式样式。 */
 :root {
   font:
     14px -apple-system,
@@ -189,6 +190,7 @@ small,
   color: var(--dim);
   font-size: 12px;
 }
+/* 望远镜视图与调度面板的工作区布局。 */
 #workspace {
   display: grid;
   gap: 16px;
@@ -232,6 +234,7 @@ canvas {
   height: 100%;
   touch-action: none;
 }
+/* 三维视图上方的状态读数、坐标轴和图层工具。 */
 .hud,
 .tools,
 .axes,
@@ -393,6 +396,7 @@ canvas {
   gap: 17px;
   font-size: 12px;
 }
+/* 整夜观测轨道和任务时间块。 */
 .tracks {
   padding: 12px 25px 15px 95px;
 }
@@ -451,6 +455,7 @@ canvas {
   overflow: auto;
   max-height: 355px;
 }
+/* 候选评分和任务队列表格。 */
 table {
   border-collapse: collapse;
   width: 100%;
@@ -512,6 +517,7 @@ tbody tr:hover,
   font-size: 20px;
   margin-top: 6px;
 }
+/* 目标详情、算法决策和模拟控制弹窗。 */
 dialog {
   background: #0e192a;
   color: inherit;
@@ -564,6 +570,7 @@ form select {
 #notice:empty {
   display: none;
 }
+/* 按视口宽度调整面板排列和操作区尺寸。 */
 @media (max-width: 1020px) {
   header {
     gap: 13px;

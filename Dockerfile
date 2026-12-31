@@ -1,3 +1,4 @@
+# 为调度器、虚拟 AAOS 和网页服务构建共用的 Python 运行镜像。
 FROM python:3.11-slim
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1

@@ -1,3 +1,4 @@
+# 配置实时轮询周期、普通源候选数量和各评分因素的权重。
 poll_s: 60
 candidates: 10
 weights:

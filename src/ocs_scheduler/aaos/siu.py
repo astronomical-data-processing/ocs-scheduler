@@ -1,3 +1,4 @@
+# 把调度结果转换为 AAOS 可识别的观测任务或等待消息。
 """Field names and RING pixel numbers match the AAOS station and observing thread."""
 
 from datetime import UTC
@@ -8,10 +9,12 @@ from astropy_healpix import lonlat_to_healpix
 from ..models import Decision, Site, Task
 
 
+# 把时间转换为带毫秒的 UTC 字符串。
 def stamp(t):
     return t.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+# 根据派发结果和台站协议生成任务字段或等待回复。
 def encode(outcome: Task | Decision, site: Site, *, native=False):
     if isinstance(outcome, Decision):
         retry = stamp(outcome.retry_at)

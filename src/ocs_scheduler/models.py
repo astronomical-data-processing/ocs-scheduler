@@ -1,3 +1,4 @@
+# 定义调度器、数据层和 AAOS 共用的数据模型与输入校验规则。
 """All times are aware. The API boundary normalizes them to UTC."""
 
 from datetime import UTC, datetime
@@ -20,12 +21,14 @@ Level = Literal["L0", "L1", "L2", "normal"]
 Policy = Literal["priority", "fifo"]
 
 
+# 统一模型的不可变性、未知字段处理和字符串校验规则。
 class Model(BaseModel):
     model_config = ConfigDict(
         extra="forbid", frozen=True, allow_inf_nan=False, str_strip_whitespace=True
     )
 
 
+# 描述站点位置、设备能力、观测限制及调度参数。
 class Site(Model):
     tel_id: int = Field(gt=0, lt=2**32, strict=True)
     telescope: Identifier
@@ -49,6 +52,7 @@ class Site(Model):
     urgency_step_s: int = Field(default=600, gt=0)
     max_retries: int = Field(default=1, ge=0)
 
+    # 检查天球像素分辨率是否为二的幂，并验证站点时区。
     @model_validator(mode="after")
     def valid(self) -> Self:
         if self.nside & (self.nside - 1):
@@ -60,6 +64,7 @@ class Site(Model):
         return self
 
 
+# 描述目标、曝光需求、采样间隔、观测窗口和告警等级。
 class ObservationRequest(Model):
     request_id: Identifier
     revision: int = Field(default=1, ge=1)
@@ -90,6 +95,7 @@ class ObservationRequest(Model):
     max_moon_phase: float = Field(default=1, ge=0, le=1)
     max_cloud_pct: float = Field(default=100, ge=0, le=100)
 
+    # 将以小时提供的采样间隔换算为秒，禁止同时指定两种单位。
     @model_validator(mode="before")
     @classmethod
     def cadence_hours(cls, data):
@@ -101,6 +107,7 @@ class ObservationRequest(Model):
             data["cadence_s"] = hours * 3600
         return data
 
+    # 检查观测窗口、目标名称和各项需求之间的约束。
     @model_validator(mode="after")
     def valid(self) -> Self:
         if self.level == "L2" and self.end is None:
@@ -116,11 +123,13 @@ class ObservationRequest(Model):
             raise ValueError("sample exceeds one day")
         return self
 
+    # 返回请求截止时刻，无明确期限时使用 UTC 可表示的最晚时刻。
     @property
     def deadline(self) -> datetime:
         return self.end or datetime.max.replace(tzinfo=UTC)
 
 
+# 记录一次采样的剩余帧数、就绪时刻和重试进度。
 class QueueItem(Model):
     failures: int = 0
     bonus: int = 0
@@ -130,10 +139,9 @@ class QueueItem(Model):
     sample: int
     remaining: int
     ready_at: Timestamp
-    planned_order: int | None = None
-    planned_latest: Timestamp | None = None
 
 
+# 封装台站上报的观测时间、天气和设备状态。
 class Conditions(Model):
     observed_at: Timestamp
     safe: StrictBool
@@ -142,18 +150,21 @@ class Conditions(Model):
     cloud_pct: float = Field(ge=0, le=100)
 
 
+# 汇集一次选源使用的站点配置、当前时间与观测条件。
 class ObservationContext(Model):
     site: Site
     now: Timestamp
     conditions: Conditions | None
 
 
+# 表示本轮选中的队列项或等待原因及重试时间。
 class Decision(Model):
     item: QueueItem | None = None
     reason: str
     retry_at: datetime | None = None
 
 
+# 保存派发编号、采样快照及执行时间限制。
 class Task(Model):
     dispatch_id: Identifier
     item: QueueItem
@@ -161,6 +172,7 @@ class Task(Model):
     site: Site | None = None
 
 
+# 描述台站回报的执行状态、时间、有效帧数和设备释放情况。
 class TaskResult(Model):
     event_id: Identifier
     dispatch_id: Identifier
@@ -174,6 +186,7 @@ class TaskResult(Model):
     result_ref: str | None = Field(default=None, max_length=240)
     phase: Identifier | None = None
 
+    # 检查执行时间顺序、未启动状态和台站任务编号是否一致。
     @model_validator(mode="after")
     def validate_task_id(self) -> Self:
         if self.started_at and self.started_at > self.ended_at:

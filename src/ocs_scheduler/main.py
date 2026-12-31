@@ -1,3 +1,4 @@
+# 调度系统的命令行入口，按运行环境启动服务或执行维护命令。
 import argparse
 import json
 import logging
@@ -5,7 +6,7 @@ import os
 from pathlib import Path
 
 import yaml
-from pydantic import AwareDatetime, TypeAdapter
+from pydantic import TypeAdapter
 
 from .aaos.server import Server
 from .clock import Clock
@@ -14,6 +15,7 @@ from .models import Conditions, Site, TaskResult
 from .scheduler import Scheduler
 
 
+# 解析命令和站点配置，选择模拟器、调度服务或数据库操作。
 def main():
     parser = argparse.ArgumentParser(description="AAOS telescope scheduler")
     parser.add_argument("--config", type=Path, default=Path("config/scheduler.yaml"))
@@ -22,9 +24,6 @@ def main():
         cmd.add_parser(name)
     for name in ("load", "conditions", "result"):
         cmd.add_parser(name).add_argument("file", type=Path)
-    plan = cmd.add_parser("plan")
-    plan.add_argument("start")
-    plan.add_argument("end")
     for mode in ("serve", "simulate"):
         tcp = cmd.add_parser(mode)
         tcp.add_argument("--host", default="127.0.0.1")
@@ -74,13 +73,6 @@ def main():
             scheduler.observe_conditions(Conditions.model_validate_json(args.file.read_bytes()))
         case "result":
             scheduler.report_result(TaskResult.model_validate_json(args.file.read_bytes()))
-        case "plan":
-            dt = TypeAdapter(AwareDatetime)
-            print(
-                scheduler.prepare_night(
-                    dt.validate_python(args.start), dt.validate_python(args.end)
-                )
-            )
         case "query":
             print(json.dumps(scheduler.query(), ensure_ascii=False, indent=2))
         case "serve":

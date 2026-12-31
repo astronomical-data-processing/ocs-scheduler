@@ -1,3 +1,4 @@
+# 管理单台望远镜的数据库事务、候选队列、任务派发和执行回报。
 """Each interactive operation is serialized per telescope, including terminal reports."""
 
 from contextlib import contextmanager
@@ -6,7 +7,7 @@ from importlib.resources import files
 from uuid import uuid4
 
 import psycopg2
-from psycopg2.extras import Json, RealDictCursor, execute_values
+from psycopg2.extras import Json, RealDictCursor
 
 from ..algorithm.lifecycle import demotions, night
 from ..algorithm.progress import settle
@@ -14,6 +15,7 @@ from ..astronomy.duration import duration
 from ..models import Conditions, ObservationRequest, QueueItem, Task, TaskResult
 
 
+# 兼容历史优先级取值，将数据库记录还原为观测请求。
 def read_request(raw):
     # Legacy 0.1 stored its default priority as 100 and persisted its own observing limits.
     if raw.get("priority", 10) > 99:
@@ -21,6 +23,7 @@ def read_request(raw):
     return ObservationRequest(**raw)
 
 
+# 将历史回报中的单数帧数字段转换为当前格式。
 def read_result(payload):
     # Read old result JSON without changing 0.1 audit records. All external fields are plural.
     if payload and "actual_nframe" in payload:
@@ -30,16 +33,23 @@ def read_result(payload):
     return payload
 
 
+# 忽略已停用的初排字段，从历史快照恢复派发任务。
 def read_task(raw):
-    item = raw["item"]
+    # 历史派发快照可能仍包含日间初排字段，读取时忽略，保留原始审计记录。
+    item = raw["item"].copy()
+    item.pop("planned_order", None)
+    item.pop("planned_latest", None)
     return Task(**(raw | {"item": item | {"request": read_request(item["request"])}}))
 
 
+# 管理指定望远镜的数据库连接和事务边界。
 class Database:
+    # 保存数据库连接信息及望远镜编号。
     def __init__(self, dsn: str, tel_id: int):
         self.dsn = dsn
         self.tel_id = tel_id
 
+    # 在事务内锁定当前望远镜，并提供操作该站数据的仓库对象。
     @contextmanager
     def transaction(self):
         connection = psycopg2.connect(self.dsn, connect_timeout=5)
@@ -51,22 +61,27 @@ class Database:
         finally:
             connection.close()
 
+    # 执行建表脚本，准备调度服务所需的表和索引。
     def initialize(self):
         with self.transaction() as repo:
             repo.cur.execute(files("ocs_scheduler.data").joinpath("schema.sql").read_text())
 
 
+# 封装同一事务内针对指定望远镜的队列及任务操作。
 class Repository:
+    # 绑定当前事务的游标和望远镜编号。
     def __init__(self, cur, tel_id):
         self.cur = cur
         self.tel = tel_id
 
+    # 记录调度事件及其关联数据。
     def event(self, kind, payload, event_id=None):
         self.cur.execute(
             "INSERT INTO ocs.events(tel_id,kind,payload,event_id) VALUES(%s,%s,%s,%s)",
             (self.tel, kind, Json(payload), event_id),
         )
 
+    # 读取最近一次上报的观测条件。
     def conditions(self):
         self.cur.execute(
             """SELECT payload FROM ocs.events WHERE tel_id=%s AND kind='conditions'
@@ -76,6 +91,7 @@ class Repository:
         row = self.cur.fetchone()
         return Conditions(**row["payload"]) if row else None
 
+    # 按请求标识写入观测需求并生成对应的采样队列。
     def ingest(self, r: ObservationRequest, now):
         data = r.model_dump(mode="json")
         self.cur.execute(
@@ -122,6 +138,7 @@ class Repository:
         self.event("ingest", data)
         return True
 
+    # 按请求和版本撤回尚未派发的采样，返回受影响数量。
     def withdraw(self, request_id, revision):
         self.cur.execute(
             """SELECT payload FROM ocs.obs_requests WHERE tel_id=%s AND request_id=%s""",
@@ -147,16 +164,17 @@ class Repository:
             self.event("withdraw", {"request_id": request_id, "revision": revision})
         return count
 
-    def candidates(self, *, all_samples=False):
+    # 按入队顺序读取每条请求中可进入选源的最早未完成采样。
+    def candidates(self):
         self.cur.execute(
-            """SELECT q.qid,q.sample,q.remaining,q.ready_at,q.planned_order,q.planned_latest,
+            """SELECT q.qid,q.sample,q.remaining,q.ready_at,
                       q.current_level,q.bonus,q.failures,q.first_start,r.payload
              FROM ocs.queue_items q JOIN ocs.obs_requests r USING(tel_id,request_id)
-             WHERE q.tel_id=%s AND q.status='queued' AND (%s OR NOT EXISTS (
+             WHERE q.tel_id=%s AND q.status='queued' AND NOT EXISTS (
                 SELECT 1 FROM ocs.queue_items p WHERE p.tel_id=q.tel_id AND p.request_id=q.request_id
-                   AND p.sample<q.sample AND p.status!='done'))
+                   AND p.sample<q.sample AND p.status!='done')
              ORDER BY q.qid""",
-            (self.tel, all_samples),
+            (self.tel,),
         )
         items = []
         for row in self.cur.fetchall():
@@ -168,6 +186,7 @@ class Repository:
             items.append(QueueItem(request=request, **row))
         return items
 
+    # 更新过期任务、续拍条件、跨夜补偿和告警等级。
     def refresh(self, now, site):
         self.cur.execute(
             """UPDATE ocs.queue_items q SET status='expired' FROM ocs.obs_requests r
@@ -214,6 +233,7 @@ class Repository:
             for level, day in demotions(row["level"], night(row["since"], site), today):
                 self.change_level(qid, level, now, "night", day)
 
+    # 修改排队任务的告警等级并记录降级原因。
     def change_level(self, qid, level, now, reason, day):
         self.cur.execute(
             """UPDATE ocs.queue_items SET current_level=%s,level_since=%s
@@ -222,21 +242,7 @@ class Repository:
         )
         self.event("demotion", {"qid": qid, "level": level, "night": str(day), "reason": reason})
 
-    def save_order(self, ids):
-        self.cur.execute(
-            """UPDATE ocs.queue_items SET planned_order=NULL,planned_latest=NULL
-                         WHERE tel_id=%s AND status='queued'""",
-            (self.tel,),
-        )
-        if ids:
-            execute_values(
-                self.cur,
-                """UPDATE ocs.queue_items q SET planned_order=v.pos,planned_latest=v.latest
-                FROM (VALUES %s) AS v(id,pos,tel,latest) WHERE q.qid=v.id AND q.tel_id=v.tel
-                AND q.status='queued'""",
-                [(qid, i, self.tel, ids[qid]) for i, qid in enumerate(ids, 1)],
-            )
-
+    # 读取本台望远镜尚未结算的派发快照。
     def active(self):
         self.cur.execute(
             """SELECT snapshot FROM ocs.tasks WHERE tel_id=%s AND result IS NULL""", (self.tel,)
@@ -244,6 +250,7 @@ class Repository:
         row = self.cur.fetchone()
         return read_task(row["snapshot"]) if row else None
 
+    # 按派发号查询台站任务、执行结果和告警响应时间。
     def lookup(self, dispatch_id):
         self.cur.execute(
             """SELECT dispatch_id,aaos_task_id,result,
@@ -258,6 +265,7 @@ class Repository:
             row["result"] = read_result(row["result"])
         return row
 
+    # 按询问编号查找先前派发，供重试时复用。
     def replay(self, inquiry):
         self.cur.execute(
             "SELECT snapshot,result,aaos_task_id FROM ocs.tasks WHERE tel_id=%s AND inquiry=%s",
@@ -270,6 +278,7 @@ class Repository:
             return False
         return read_task(row["snapshot"])
 
+    # 生成派发号，保存任务快照并更新采样占用状态。
     def dispatch(self, item, inquiry, ctx, reason, *, span=None):
         latest = (
             item.request.deadline - (span or duration(item, ctx.site)) if item.request.end else None
@@ -304,6 +313,7 @@ class Repository:
         )
         return task
 
+    # 将调度派发号与 AAOS 返回的任务号绑定。
     def bind(self, dispatch_id, task_id, now):
         self.cur.execute(
             """UPDATE ocs.tasks SET aaos_task_id=%s WHERE tel_id=%s
@@ -319,6 +329,7 @@ class Repository:
             if not row or row["aaos_task_id"] != task_id or row["result"] is not None:
                 raise ValueError("conflicting or closed dispatch")
 
+    # 核对任务身份和时间范围后记录实际下发时刻。
     def dispatched(self, dispatch_id, task_id, at, now):
         self.cur.execute(
             """UPDATE ocs.tasks SET dispatched_at=%s WHERE tel_id=%s AND
@@ -329,6 +340,7 @@ class Repository:
         if not self.cur.rowcount:
             raise ValueError("invalid send receipt")
 
+    # 核验执行回报并去重，结算帧数和后续采样状态。
     def finish(self, result: TaskResult, now, site):
         payload = result.model_dump(mode="json")
         self.cur.execute(

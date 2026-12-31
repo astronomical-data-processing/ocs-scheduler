@@ -1,3 +1,4 @@
+# 离线调度入口，仅读取快照和站点配置即可复现一次队列决策，无需连接数据库或 AAOS。
 """Read one decision snapshot. No database, AAOS or wall clock is consulted."""
 
 import argparse
@@ -14,6 +15,8 @@ from .priority import ordinary_key
 
 
 class Snapshot(Model):
+    """保存一次离线决策所需的时间、设备状态、候选队列和当前任务。"""
+
     now: Timestamp
     conditions: Conditions | None
     items: list[QueueItem]
@@ -21,6 +24,7 @@ class Snapshot(Model):
 
     @model_validator(mode="after")
     def check_items(self):
+        """检查队列和当前任务中的编号是否重复，以及采样序号和剩余帧数是否在有效范围内。"""
         ids = set()
         requests = set()
         for item in self.items + ([self.active.item] if self.active else []):
@@ -37,6 +41,7 @@ class Snapshot(Model):
 
 
 def evaluate(snapshot: Snapshot, site: Site):
+    """根据快照生成一次决策，设备有任务时给出控制建议或保持当前任务，空闲时返回任务或等待原因。"""
     ctx = ObservationContext(site=site, now=snapshot.now, conditions=snapshot.conditions)
     if snapshot.active:
         advice = control_advice(snapshot.items, ctx, snapshot.active)
@@ -69,6 +74,7 @@ def evaluate(snapshot: Snapshot, site: Site):
 
 
 def main():
+    """读取并校验命令行指定的站点配置和观测快照，将决策打印为 JSON。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("snapshot", type=Path)
     parser.add_argument("--config", type=Path, default=Path("config/scheduler.yaml"))

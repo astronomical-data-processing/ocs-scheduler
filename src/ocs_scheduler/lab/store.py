@@ -1,3 +1,4 @@
+# 通过共享目录保存模拟夜状态、追加事件并生成随机观测样例。
 """Per-night append-only telemetry and atomic command snapshots on a Docker volume."""
 
 import json
@@ -12,12 +13,14 @@ from uuid import uuid4
 ROOT = Path(os.getenv("OCS_LAB", "/lab"))
 
 
+# 把 JSON 写入临时文件再原子替换目标文件。
 def write(path, data):
     tmp = path.with_name(uuid4().hex + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False))
     tmp.replace(path)
 
 
+# 读取 JSON 文件，文件不存在时使用默认值。
 def read(path, default=None):
     try:
         return json.loads(path.read_text())
@@ -25,20 +28,24 @@ def read(path, default=None):
         return default
 
 
+# 读取当前观测夜的运行编号。
 def active():
     return read(ROOT / "active")
 
 
+# 根据时钟控制状态换算开夜后经过的模拟秒数。
 def now(state):
     return round(
         min(state["duration"], state["at"] + max(0, time.time() - state["wall"]) * state["rate"]), 6
     )
 
 
+# 把本夜相对秒数转换为 UTC 时间字符串。
 def iso(cfg, t):
     return datetime.fromtimestamp(cfg["epoch"] + t, UTC).isoformat()
 
 
+# 追加一条带模拟时间和事件类型的回放记录。
 def event(folder, t, kind, **fields):
     raw = json.dumps(
         {"t": t, "kind": kind, **fields}, separators=(",", ":"), ensure_ascii=False, allow_nan=False
@@ -47,6 +54,7 @@ def event(folder, t, kind, **fields):
         f.write((raw + "\n").encode())
 
 
+# 用指定随机数生成器构造目标及其观测需求。
 def target(cfg, rng, index, level="normal", t=0):
     end = cfg["duration"]
     normal = level == "normal"
@@ -71,6 +79,7 @@ def target(cfg, rng, index, level="normal", t=0):
     }
 
 
+# 根据本夜随机种子和告警参数生成模拟 ToO 序列。
 def alerts(cfg):
     rng = random.Random(cfg["seed"] + 1)
     events = []

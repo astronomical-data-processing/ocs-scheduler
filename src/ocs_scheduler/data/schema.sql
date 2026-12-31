@@ -1,10 +1,13 @@
+-- 初始化调度数据库并兼容已有表结构，供服务启动时重复执行。
 CREATE SCHEMA IF NOT EXISTS ocs;
+-- 按望远镜和请求编号保存原始观测需求。
 CREATE TABLE IF NOT EXISTS ocs.obs_requests (
     tel_id bigint NOT NULL,
     request_id text NOT NULL,
     payload jsonb NOT NULL,
     PRIMARY KEY (tel_id,request_id)
 );
+-- 按采样记录队列状态、剩余帧数和最早就绪时刻。
 CREATE TABLE IF NOT EXISTS ocs.queue_items (
     qid bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     tel_id bigint NOT NULL,
@@ -12,13 +15,12 @@ CREATE TABLE IF NOT EXISTS ocs.queue_items (
     sample integer NOT NULL CHECK (sample>0),
     remaining integer NOT NULL CHECK (remaining>=0),
     ready_at timestamptz NOT NULL,
-    planned_order integer,
-    planned_latest timestamptz,
     status text NOT NULL DEFAULT 'queued',
     FOREIGN KEY (tel_id,request_id) REFERENCES ocs.obs_requests,
     UNIQUE (tel_id,request_id,sample),
     UNIQUE (tel_id,qid)
 );
+-- 保存每次派发的任务快照、台站绑定和执行结果。
 CREATE TABLE IF NOT EXISTS ocs.tasks (
     dispatch_id text PRIMARY KEY,
     tel_id bigint NOT NULL,
@@ -34,6 +36,7 @@ CREATE TABLE IF NOT EXISTS ocs.tasks (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_telescope ON ocs.tasks(tel_id) WHERE result IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_sample ON ocs.tasks(qid) WHERE result IS NULL;
+-- 保留调度事件，按望远镜和事件编号防止重复回报。
 CREATE TABLE IF NOT EXISTS ocs.events (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     tel_id bigint NOT NULL,
@@ -64,10 +67,12 @@ ALTER TABLE ocs.tasks ADD COLUMN IF NOT EXISTS dispatched_at timestamptz;
 
 -- Producers publish a complete ordered JSON array atomically. Copy it to the
 -- night at opening so subsequent changes to a batch cannot change a live run.
+-- 接收上游一次性提交的有序普通源列表。
 CREATE TABLE IF NOT EXISTS ocs.source_batches (
     batch_id text PRIMARY KEY,
     items jsonb NOT NULL CHECK (jsonb_typeof(items) = 'array')
 );
+-- 在开夜时复制目标列表，保证整夜使用同一份顺序。
 CREATE TABLE IF NOT EXISTS ocs.nights (
     run text PRIMARY KEY,
     tel_id bigint NOT NULL UNIQUE,
@@ -75,6 +80,7 @@ CREATE TABLE IF NOT EXISTS ocs.nights (
     epoch timestamptz NOT NULL,
     items jsonb NOT NULL
 );
+-- 暂存外部或模拟 ToO 告警，供轮询时接收并记录处理结果。
 CREATE TABLE IF NOT EXISTS ocs.incoming_alerts (
     run text NOT NULL REFERENCES ocs.nights,
     alert_id text NOT NULL,

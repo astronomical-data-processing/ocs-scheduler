@@ -1,3 +1,4 @@
+# 为独立 TCP 服务模拟可恢复的台站观测和结果回报。
 """Virtual station. Exposure proceeds independently of RPC and reconnects."""
 
 import json
@@ -18,7 +19,9 @@ from ..clock import save
 log = logging.getLogger(__name__)
 
 
+# 管理单台模拟设备的本地任务状态和曝光线程。
 class Device:
+    # 绑定站点和时钟，从本地文件恢复设备进度。
     def __init__(self, site, clock, path):
         self.site, self.clock, self.path = site, clock, path
         self.state = json.loads(path.read_text()) if path.exists() else {}
@@ -26,11 +29,13 @@ class Device:
         self.wake = Event()
         self.worker = None
 
+    # 在锁内更新并持久化设备状态。
     def update(self, **changes):
         with self.lock:
             self.state.update(changes)
             save(self.path, self.state)
 
+    # 响应调度端的查询及控制消息。
     def callback(self, msg):
         op = msg["GENERAL-INFO"]["operate"]
         with self.lock:
@@ -63,12 +68,14 @@ class Device:
                     log.info("INTERRUPT %s", ident)
             return {"command_id": ident, "accepted": ok}
 
+    # 确保同一时间只有一个曝光线程运行。
     def start(self):
         if self.worker and self.worker.is_alive():
             return
         self.worker = Thread(target=self.expose, daemon=True)
         self.worker.start()
 
+    # 推进模拟曝光并保存完成或中止的结果。
     def expose(self):
         s = self.state
         info = s["task"]["TELESCOPE-INFO"]
@@ -99,6 +106,7 @@ class Device:
                 }
             )
 
+    # 封装台站请求并通过当前会话发给调度器。
     def rpc(self, op, header=None, **fields):
         return self.peer.call(
             {
@@ -108,6 +116,7 @@ class Device:
             }
         )
 
+    # 根据本地进度申请任务、登记任务号或补报执行结果。
     def observe(self):
         s = self.state
         if not s.get("dispatch"):
@@ -159,6 +168,7 @@ class Device:
                 self.update()
         return self.clock()
 
+    # 在连接期间同步设备条件并推进观测流程。
     def online(self):
         now = self.clock()
         config = self.clock.config
@@ -236,6 +246,7 @@ class Device:
             self.wake.wait(min(0.1, 2 / self.clock.rate))
 
 
+# 启动独立虚拟台站，维护连接并在断线后恢复通信。
 def run(site, clock, args):
     device = Device(site, clock, args.state / "device.json")
     delay = 1

@@ -1,3 +1,4 @@
+# 接受 AAOS 连接，完成身份验证并管理当前台站会话。
 """Single authenticated station, no reverse listener."""
 
 import hmac
@@ -14,7 +15,9 @@ from .station import adapter
 log = logging.getLogger(__name__)
 
 
+# 负责单个连接的握手、会话接管与退出。
 class Handler(socketserver.BaseRequestHandler):
+    # 校验接入信息，为当前连接选择轮询或独立服务的消息处理方式。
     def handle(self):
         server = self.server
         sock = self.request
@@ -64,10 +67,12 @@ class Handler(socketserver.BaseRequestHandler):
             log.warning("handshake failed")
 
 
+# 持有调度服务、连接密钥和当前活动会话的 TCP 服务器。
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
+    # 校验密钥并初始化监听地址及会话管理状态。
     def __init__(self, address, scheduler, key):
         if not key:
             raise ValueError("AAOS_KEY required")
@@ -76,6 +81,7 @@ class Server(socketserver.ThreadingTCPServer):
         self.peer = None
         super().__init__(address, Handler)
 
+    # 关闭活动会话并释放服务器监听资源。
     def server_close(self):
         if self.peer:
             self.peer.close()

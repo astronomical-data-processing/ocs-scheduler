@@ -1,3 +1,4 @@
+# 用仓库样例在固定时刻演示一次离线选源，无需连接数据库。
 """Run a single fixed-time selection without starting a server or writing to a database."""
 
 from pathlib import Path

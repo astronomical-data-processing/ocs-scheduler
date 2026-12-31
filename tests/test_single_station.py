@@ -1,3 +1,4 @@
+# 覆盖单站请求、跨夜处理、任务回执和设备对账的集成场景。
 from datetime import timedelta
 
 import pytest
@@ -11,17 +12,20 @@ from ocs_scheduler.models import ObservationContext, ObservationRequest, Task
 from ocs_scheduler.scheduler import Scheduler
 
 
+# 从当前望远镜的事务中读取候选采样。
 def read(s):
     with s.db.transaction() as repo:
         return repo.candidates()
 
 
+# 构造无默认截止时刻的单次采样请求并校验覆盖参数。
 def pending(req, **fields):
     return ObservationRequest.model_validate(
         req.model_dump() | {"end": None, "samples": 1} | fields
     )
 
 
+# 核对 AAOS 任务中的坐标、天区编号和曝光字段。
 def test_aaos_fields(item, site):
     import astropy.units as u
     from astropy_healpix import HEALPix
@@ -40,6 +44,7 @@ def test_aaos_fields(item, site):
     assert "task_id" not in msg["GENERAL-INFO"]
 
 
+# 检查天文限制、采样间隔单位及优先级边界。
 def test_limits(req, site, now):
     r = pending(req)
     assert not visible(r, site, now.replace(day=18), timedelta(minutes=6))
@@ -52,6 +57,7 @@ def test_limits(req, site, now):
             ObservationRequest(**(raw | fields))
 
 
+# 核对普通源优先级和 L2 预留规则。
 def test_priority_and_l2(req, site, state, now, item):
     ctx = ObservationContext(site=site, conditions=state, now=now)
     high = item.model_copy(update={"request": pending(req, priority=4)})
@@ -68,6 +74,7 @@ def test_priority_and_l2(req, site, state, now, item):
     assert select_next([later, earlier], ctx).item.qid == 2
 
 
+# 验证跨夜状态在调度服务重启后保持一致。
 def test_rollover_and_restart(scheduler, req, now):
     s = scheduler
     s.submit(
@@ -98,6 +105,7 @@ def test_rollover_and_restart(scheduler, req, now):
         assert repo.cur.fetchone()["n"] == 3
 
 
+# 检查执行中的任务保护和天气中止处理。
 def test_active_protected_and_weather(scheduler, req, now):
     s = scheduler
     s.submit([pending(req, level="L0")])
@@ -111,6 +119,7 @@ def test_active_protected_and_weather(scheduler, req, now):
     assert read(s)[0].request.level == "L1"
 
 
+# 验证跳过多个观测夜时补做相应的等级转换。
 def test_skipped_nights(scheduler, req, now):
     scheduler.submit([pending(req, level="L0")])
     scheduler.clock = lambda: now + timedelta(days=4)
@@ -118,6 +127,7 @@ def test_skipped_nights(scheduler, req, now):
     assert read(scheduler)[0].request.level == "normal"
 
 
+# 检查台站任务号绑定和重复询问的派发复用。
 def test_binding_and_replay(scheduler, req, now):
     s = scheduler
     s.submit([pending(req)])
@@ -137,6 +147,7 @@ def test_binding_and_replay(scheduler, req, now):
     assert s.lookup(task.dispatch_id)["aaos_task_id"] == "81"
 
 
+# 确认失败次数超限后不再继续重试。
 def test_retry_limit(scheduler, req, now):
     s = scheduler
     s.submit([req])
@@ -159,6 +170,7 @@ def test_retry_limit(scheduler, req, now):
         assert {r["status"] for r in repo.cur.fetchall()} == {"failed"}
 
 
+# 检查部分帧续拍及被抢占后的优先级补偿。
 def test_stack_and_bonus(scheduler, req, now):
     s = scheduler
     s.submit([pending(req)])
@@ -173,6 +185,7 @@ def test_stack_and_bonus(scheduler, req, now):
     assert (read(s)[0].remaining, read(s)[0].bonus) == (5, 1)
 
 
+# 验证相邻采样间隔按两次开始时间计算。
 def test_start_to_start(scheduler, req, now):
     s = scheduler
     s.submit([req])
@@ -183,6 +196,7 @@ def test_start_to_start(scheduler, req, now):
     assert read(s)[0].ready_at == now + timedelta(seconds=1820)
 
 
+# 检查请求修订版本和撤回的约束。
 def test_revision_and_withdrawal(scheduler, req):
     s = scheduler
     r = pending(req, level="L0", alert_id="grb")
@@ -195,7 +209,9 @@ def test_revision_and_withdrawal(scheduler, req):
     assert not read(s)
 
 
+# 模拟台站与调度器的双向协议交互。
 def test_adapter_exchange(scheduler, req, now):
+    # 构造台站消息并交由调度服务处理。
     def incoming(op, **fields):
         return handle(
             s,
@@ -208,6 +224,7 @@ def test_adapter_exchange(scheduler, req, now):
 
     seen = []
 
+    # 模拟台站对曝光估算、控制和查询操作的应答。
     def station(op, **msg):
         seen.append(op)
         if op == "etc":
@@ -235,11 +252,13 @@ def test_adapter_exchange(scheduler, req, now):
     assert s.query()["active"] is None
 
 
+# 检查派发回执与 L0 响应耗时的计算。
 def test_receipts_and_l0_timing(scheduler, req, now):
     s = scheduler
     s.submit([pending(req, level="L0", alert_received_at=now - timedelta(seconds=3))])
     d = s.get_next_task("poll").dispatch_id
 
+    # 构造台站任务绑定或实际下发回执。
     def receipt(op, **fields):
         return handle(
             s,
@@ -258,6 +277,7 @@ def test_receipts_and_l0_timing(scheduler, req, now):
     assert s.query()["active"]["dispatch_id"] == d
 
 
+# 确认跨夜时 L2 和普通源保留原等级。
 def test_no_downgrade_of_l2_or_normal(scheduler, req, now):
     s = scheduler
     s.submit(
@@ -270,6 +290,7 @@ def test_no_downgrade_of_l2_or_normal(scheduler, req, now):
         s.resolve(req.model_dump(mode="json") | {"exptime": None, "mag_lim": 21})
 
 
+# 验证设备未释放或观测条件变化时的重复询问处理。
 def test_unreleased_or_new_conditions_no_replay(scheduler, req, state):
     s = scheduler
     s.submit([req])

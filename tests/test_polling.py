@@ -1,3 +1,4 @@
+# 验证定时轮询下的候选筛选、加权评分和 L0 处理。
 from uuid import uuid4
 
 import pytest
@@ -10,6 +11,7 @@ from ocs_scheduler.lab.store import iso, write
 from ocs_scheduler.lab.upstream import normalize, prepare
 
 
+# 构造可控的天空数据与实时调度参数。
 @pytest.fixture
 def cfg(now):
     return {
@@ -26,6 +28,7 @@ def cfg(now):
     }
 
 
+# 构造可按测试场景覆盖属性的目标。
 def target(name, **kw):
     return {
         "id": name,
@@ -38,6 +41,7 @@ def target(name, **kw):
     } | kw
 
 
+# 验证先过滤再按上游顺序截取候选，并按权重评分。
 def test_order_filter_and_weights(cfg, site):
     items = [
         target("hidden", dec=-30),
@@ -58,6 +62,7 @@ def test_order_filter_and_weights(cfg, site):
     assert all(b["start"] % 60 == 0 for b in project(cfg, rows, 2, [10, 45]))
 
 
+# 检查中断决策是否预留当前帧的读出时间。
 @pytest.mark.parametrize(
     ("t", "deadline", "frames"), [(2, 60, 0), (10, 40, 1), (10, 39, 0), (45, 75, 2), (45, 73, 1)]
 )
@@ -66,6 +71,7 @@ def test_stop_accounts_for_readout(t, deadline, frames):
     assert stop_frame(job, t, deadline, 4) == frames
 
 
+# 串联上游批次、忙闲轮询、L0 通知与结果结算。
 def test_batch_poll_and_l0_settlement(scheduler, cfg, tmp_path, monkeypatch):
     db = scheduler.db
     run = uuid4().hex
@@ -88,6 +94,7 @@ def test_batch_poll_and_l0_settlement(scheduler, cfg, tmp_path, monkeypatch):
         live.elapsed = lambda: t
         live.session(run, None)
 
+        # 构造并发送一次带设备状态的模拟轮询。
         def poll(key, current=None, result=None):
             return live.dispatch(
                 {

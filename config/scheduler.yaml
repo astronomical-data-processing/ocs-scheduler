@@ -1,3 +1,4 @@
+# 定义虚拟观测站的位置、仪器能力和调度限制，接入真实设备前需替换。
 # Fictional test station. Replace all names and limits before integration.
 tel_id: 1001
 telescope: VT1

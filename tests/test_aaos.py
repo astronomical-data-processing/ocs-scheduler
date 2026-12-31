@@ -1,3 +1,4 @@
+# 检查 AAOS 消息边界和套接字上的请求应答。
 import socket
 import threading
 
@@ -7,6 +8,7 @@ from ocs_scheduler.aaos.protocol import HEADER, receive, send
 from ocs_scheduler.aaos.server import Server
 
 
+# 验证非法长度的消息帧会被拒绝。
 def test_bad_length():
     a, b = socket.socketpair()
     with a, b:
@@ -15,6 +17,7 @@ def test_bad_length():
             receive(b)
 
 
+# 通过套接字检查台站与调度器的消息交换。
 def test_socket_exchange(scheduler, req, now):
     s = scheduler
     with Server(("127.0.0.1", 0), s, "test") as server:
@@ -27,6 +30,7 @@ def test_socket_exchange(scheduler, req, now):
 
         peer = Session(client, lambda body: {})
 
+        # 发送指定操作并读取对应的台站协议回复。
         def exchange(op, **kwargs):
             try:
                 return peer.call(

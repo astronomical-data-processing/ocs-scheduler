@@ -1,3 +1,4 @@
+# 验证双向 TCP 会话、模拟时钟和断线恢复。
 import json
 import socket
 import threading
@@ -12,6 +13,7 @@ from ocs_scheduler.clock import Clock
 from ocs_scheduler.simulator import Device
 
 
+# 检查分片、粘连及截断的 TCP 消息帧。
 def test_frames_fragmented_coalesced_truncated():
     a, b = socket.socketpair()
     with a, b:
@@ -26,12 +28,14 @@ def test_frames_fragmented_coalesced_truncated():
             receive(b)
 
 
+# 模拟双向并发调用及超时后才到达的应答。
 def test_full_duplex_and_late_reply():
     # Four blocked calls must not starve reverse control requests.
     a, b = socket.socketpair()
     barrier = threading.Barrier(4, timeout=3)
     release = threading.Event()
 
+    # 按测试场景延迟回复或向请求方反向调用。
     def handler(body):
         if "slow" in body:
             release.wait(2)
@@ -54,6 +58,7 @@ def test_full_duplex_and_late_reply():
         server.close()
 
 
+# 检查时间基准持久化及配置不一致时的拒绝行为。
 def test_clock_persisted_and_mismatch(tmp_path):
     from conftest import ROOT
 
@@ -68,6 +73,7 @@ def test_clock_persisted_and_mismatch(tmp_path):
         restored.sync(anchor | {"epoch": 0})
 
 
+# 验证过期控制指令被拒绝且重复指令不会重复执行。
 def test_stale_and_repeated_control(site, tmp_path, now):
     device = Device(site, lambda: now, tmp_path / "state.json")
     device.update(dispatch="D17")
@@ -85,6 +91,7 @@ def test_stale_and_repeated_control(site, tmp_path, now):
     assert device.state["stop"] == "C2"
 
 
+# 模拟确认丢失后从持久化状态重新提交结果。
 def test_lost_ack_replays_persisted_result(scheduler, req, now, tmp_path):
     scheduler.submit([req])
     task = scheduler.get_next_task("R17")
@@ -104,6 +111,7 @@ def test_lost_ack_replays_persisted_result(scheduler, req, now, tmp_path):
     device.update(dispatch=d, id="81", result=result)
     from ocs_scheduler.aaos.protocol import handle
 
+    # 把模拟台站消息传给调度器协议处理入口。
     def deliver(op, **fields):
         return handle(
             scheduler,
@@ -114,6 +122,7 @@ def test_lost_ack_replays_persisted_result(scheduler, req, now, tmp_path):
             },
         )
 
+    # 在消息已送达后模拟连接中断，使台站收不到确认。
     def lose(op, **fields):
         deliver(op, **fields)
         raise ConnectionError()
@@ -136,6 +145,7 @@ def test_lost_ack_replays_persisted_result(scheduler, req, now, tmp_path):
         assert repo.cur.fetchone()["count"] == 1
 
 
+# 检查握手认证以及新连接接管旧会话。
 def test_auth_and_session_replacement(scheduler):
     from ocs_scheduler.aaos.protocol import send
     from ocs_scheduler.aaos.server import Server
@@ -162,6 +172,7 @@ def test_auth_and_session_replacement(scheduler):
             thread.join()
 
 
+# 验证提交请求等待应答期间仍能响应反向调用。
 def test_callback_while_push_waits(scheduler, req, now):
     from ocs_scheduler.aaos.protocol import handle
     from ocs_scheduler.aaos.station import adapter
@@ -169,6 +180,7 @@ def test_callback_while_push_waits(scheduler, req, now):
     a, b = socket.socketpair()
     calls = []
 
+    # 记录反向操作并返回模拟台站确认。
     def callback(body):
         calls.append(body["GENERAL-INFO"]["operate"])
         if "command" in body:
@@ -179,6 +191,7 @@ def test_callback_while_push_waits(scheduler, req, now):
     station = Session(b, callback)
     scheduler.station = adapter(server, scheduler.site.tel_id)
 
+    # 通过台站会话发起带望远镜编号的请求。
     def ask(op, **kwargs):
         return station.call(
             {

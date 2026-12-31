@@ -1,4 +1,5 @@
 #!/bin/sh
+# 只读检查当前观测夜的容器、TCP 连接、任务进度和派发回报。
 # Read-only overview. COMPOSE_PROJECT_NAME can select an isolated replay.
 set -eu
 cd "$(dirname "$0")/.."

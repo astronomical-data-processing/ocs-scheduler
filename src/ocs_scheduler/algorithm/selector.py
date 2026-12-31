@@ -1,3 +1,5 @@
+"""队列模式和离线快照的单次选源入口。当前 AAOS 轮询模式由 lab/dispatch.py 调用 lab/motion.py 选源。"""
+
 from datetime import timedelta
 
 from ..astronomy.duration import duration
@@ -8,6 +10,7 @@ from .too import reserve_l2
 
 
 def wait(ctx: ObservationContext, reason: str, items=()) -> Decision:
+    """生成等待决策，若有任务将在默认重试时间前就绪，则提前到最早的就绪时刻重试。"""
     retry = ctx.now + timedelta(seconds=ctx.site.retry_s)
     for item in items:
         if ctx.now < item.ready_at < retry:
@@ -16,9 +19,10 @@ def wait(ctx: ObservationContext, reason: str, items=()) -> Decision:
 
 
 def select_next(items: list[QueueItem], ctx: ObservationContext) -> Decision:
+    """优先选择可执行的 L0、L1，再尝试能在 L2 预留时间前完成的普通源，最后选择 L2 或等待。"""
     if reason := unavailable(ctx):
         return wait(ctx, reason)
-    # Do not delay an L0 by calculating the geometry of the entire ordinary queue.
+    # 先检查紧急告警，避免普通源的可见性计算拖慢 L0 响应。
     for level in ("L0", "L1"):
         for item in sorted((i for i in items if i.request.level == level), key=lambda i: i.qid):
             if eligible(item, ctx):

@@ -1,3 +1,4 @@
+// 用 Three.js 构建地平式望远镜和天球，根据实时或回放时刻还原指向。
 import * as T from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 export const colors = {
@@ -9,20 +10,24 @@ export const colors = {
 };
 const rad = Math.PI / 180,
   { sin, cos, atan2, sqrt } = Math;
+// 将方位角、高度角和距离换算为场景中的三维向量。
 const vec = (az, h, d = 1) =>
   new T.Vector3(
     d * sin(az * rad) * cos(h * rad),
     d * sin(h * rad),
     -d * cos(az * rad) * cos(h * rad),
   );
+// 按模拟秒数在相邻的分钟采样之间插值。
 export function grid(cfg, t) {
   const x = Math.max(0, Math.min(cfg.sky.length - 1.001, t / 60)),
     i = Math.floor(x);
+  // 日月方位角跨越零度时沿较短方向插值。
   return cfg.sky[i].map((a, k) => {
     let b = cfg.sky[i + 1][k] - a;
     return a + (x - i) * ([9, 11].includes(k) ? ((b + 540) % 360) - 180 : b);
   });
 }
+// 用当前天空基向量将赤经赤纬换算为地平坐标。
 export function point(row, r) {
   const a = r.ra * rad,
     b = r.dec * rad,
@@ -34,6 +39,7 @@ export function point(row, r) {
   );
   return [(atan2(y, x) / rad + 360) % 360, atan2(z, sqrt(x * x + y * y)) / rad];
 }
+// 按转轴加减速曲线计算已转过的角度。
 function travel(d, t, v, a) {
   if (!d) return 0;
   const ramp = Math.min(v / a, sqrt(Math.abs(d) / a)),
@@ -42,6 +48,7 @@ function travel(d, t, v, a) {
   const dist = x < ramp ? (a * x * x) / 2 : v * (x - ramp / 2);
   return Math.sign(d) * (t < total / 2 ? dist : Math.abs(d) - dist);
 }
+// 从任务进度求出望远镜此刻的方位角和高度角。
 export function pose(state, t) {
   const j = state.job;
   if (!j) return state.pose;
@@ -53,6 +60,7 @@ export function pose(state, t) {
     m.origin[1] + travel(m.delta[1], s, 3, 1),
   ];
 }
+// 初始化望远镜、天球图层和相机，绑定选源交互及逐帧更新。
 export function scene(host, get, select) {
   const canvas = host.querySelector("canvas"),
     renderer = new T.WebGLRenderer({ canvas, antialias: true, alpha: true });
@@ -65,18 +73,21 @@ export function scene(host, get, select) {
   controls.minDistance = 3.7;
   controls.maxDistance = 108;
   controls.maxPolarAngle = 2.8;
+  // 恢复默认相机位置和观察中心。
   const reset = () => {
     camera.position.set(5.7, 4.5, 8);
     controls.target.set(0, 2.4, 0);
     controls.update();
   };
   reset();
+  // 容器尺寸变化时同步渲染分辨率和相机投影。
   const resize = new ResizeObserver(() => {
     camera.aspect = host.clientWidth / host.clientHeight;
     camera.updateProjectionMatrix();
     renderer.setSize(host.clientWidth, host.clientHeight, false);
   });
   resize.observe(host);
+  // 在指定父节点下创建可整体变换的对象组。
   const group = (parent = scene) => {
     let g = new T.Group();
     parent.add(g);
@@ -99,15 +110,19 @@ export function scene(host, get, select) {
     navy = 0x182f48,
     white = 0xe0eaf6,
     dark = 0x08111f;
+  // 组合几何体和材质，并将网格放入指定位置。
   const add = (p, g, m, x = 0, y = 0, z = 0) => {
     let o = new T.Mesh(g, m);
     p.add(o);
     o.position.set(x, y, z);
     return o;
   };
+  // 创建受场景光照影响的机械部件材质。
   const mat = (color) =>
     new T.MeshStandardMaterial({ color, metalness: 0.38, roughness: 0.42 });
+  // 创建不受光照影响的纯色材质。
   const basic = (color) => new T.MeshBasicMaterial({ color });
+  // 用圆柱体构造镜筒或转轴等部件。
   const cyl = (p, r, h, c, x, y, z) =>
     add(
       p,
@@ -117,8 +132,10 @@ export function scene(host, get, select) {
       y,
       z,
     );
+  // 用长方体构造支架等机械部件。
   const box = (p, w, h, d, c, x, y, z) =>
     add(p, new T.BoxGeometry(w, h, d), mat(c), x, y, z);
+  // 按点列绘制指定颜色和透明度的折线。
   function line(p, points, col, opacity = 0.6) {
     let l = new T.Line(
       new T.BufferGeometry().setFromPoints(points),
@@ -127,6 +144,7 @@ export function scene(host, get, select) {
     p.add(l);
     return l;
   }
+  // 把文字绘制到纹理上，生成始终面向相机的标签。
   function text(p, label, color, size = 1.5) {
     const cv = document.createElement("canvas");
     cv.width = 320;
@@ -145,7 +163,9 @@ export function scene(host, get, select) {
     p.add(s);
     return s;
   }
+  // 每隔三度采样一圈，生成闭合曲线的顶点。
   const arc = (fn) => Array.from({ length: 121 }, (_, i) => fn(i * 3));
+  // 在指定高度绘制水平圆环。
   const ring = (p, r, y, c, o = 0.6) =>
     line(
       p,
@@ -315,7 +335,9 @@ export function scene(host, get, select) {
     previous = "",
     down,
     globe = false;
+  // 记录按下位置，用于区分单击和拖动视角。
   canvas.onpointerdown = (e) => (down = [e.clientX, e.clientY]);
+  // 用射线检测点击的天球目标，打开对应详情。
   canvas.onclick = (e) => {
     if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 5)
       return;
@@ -357,12 +379,15 @@ export function scene(host, get, select) {
         "</label>",
     )
     .join("");
+  // 根据复选框切换单个天球图层的可见性。
   host.querySelector("#layers").onchange = (e) =>
     (layers[e.target.value].visible = e.target.checked);
+  // 展开或收起图层控制面板。
   host.querySelector("#layerBtn").onclick = () => {
     const l = host.querySelector("#layers");
     l.hidden = !l.hidden;
   };
+  // 切换天球全景视角并退出跟随模式。
   host.querySelector("#globe").onclick = (e) => {
     globe = !globe;
     e.target.classList.toggle("on", globe);
@@ -374,6 +399,7 @@ export function scene(host, get, select) {
       controls.update();
     } else reset();
   };
+  // 退出全景和跟随模式并恢复默认视角。
   host.querySelector("#reset").onclick = () => {
     globe = false;
     host.querySelector("#globe").classList.remove("on");
@@ -381,6 +407,7 @@ export function scene(host, get, select) {
     host.querySelector("#follow").classList.remove("on");
     reset();
   };
+  // 切换望远镜跟随视角并退出全景模式。
   host.querySelector("#follow").onclick = (e) => {
     globe = false;
     host.querySelector("#globe").classList.remove("on");
@@ -388,6 +415,7 @@ export function scene(host, get, select) {
     e.target.classList.toggle("on", follow);
   };
   let lastUpdate = 0;
+  // 按当前页面时间更新机架、天体位置和相机，再绘制场景。
   renderer.setAnimationLoop((ms) => {
     const s = get();
     if (!s) return;

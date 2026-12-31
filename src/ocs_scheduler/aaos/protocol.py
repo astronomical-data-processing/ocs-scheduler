@@ -1,3 +1,4 @@
+# 定义 TCP 消息帧和独立服务的 AAOS 请求格式。
 """TCP v1: big-endian uint32 byte length and UTF-8 JSON."""
 
 import json
@@ -13,6 +14,7 @@ HEADER = struct.Struct("!I")
 MAX_FRAME = 65536
 
 
+# 循环接收指定字节数，连接提前关闭时报告消息截断。
 def read_exact(sock, n):
     buf = bytearray()
     while len(buf) < n:
@@ -23,6 +25,7 @@ def read_exact(sock, n):
     return buf
 
 
+# 校验长度前缀并将一帧 UTF-8 消息解码为 JSON 对象。
 def receive(sock):
     (n,) = HEADER.unpack(read_exact(sock, HEADER.size))
     if not 1 <= n <= MAX_FRAME:
@@ -34,6 +37,7 @@ def receive(sock):
     return obj
 
 
+# 将消息编码为 JSON，检查大小后连同四字节长度前缀发送。
 def send(sock, msg):
     raw = json.dumps(msg, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
     if len(raw) > MAX_FRAME:
@@ -41,6 +45,7 @@ def send(sock, msg):
     sock.sendall(HEADER.pack(len(raw)) + raw)
 
 
+# 约束操作类型及关联请求或派发所需的标识。
 class Header(Model):
     operate: Literal[
         "request", "result", "query", "conditions", "push", "bind", "sent", "withdraw", "reconcile"
@@ -50,21 +55,25 @@ class Header(Model):
     dispatch_id: Identifier | None = None
 
 
+# 关联调度派发号、台站任务号和可选的下发时间。
 class Receipt(Model):
     dispatch_id: Identifier
     task_id: Identifier
     dispatched_at: Timestamp | None = None
 
 
+# 指定要撤回的观测请求及其版本。
 class Withdrawal(Model):
     request_id: Identifier
     revision: int = Field(ge=1)
 
 
+# 校验消息中的望远镜编号类型。
 class Telescope(Model):
     tel_id: int = Field(strict=True)
 
 
+# 核对望远镜身份，按操作类型调用独立调度服务并构造回复。
 def handle(scheduler, msg):
     header = Header.model_validate(msg.get("GENERAL-INFO"))
     tel = Telescope.model_validate(msg.get("TELESCOPE-INFO"))

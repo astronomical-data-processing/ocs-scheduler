@@ -1,3 +1,4 @@
+# 用 Skyfield 独立核对调度器的天体指向计算。
 """Offline pointing cross-check. Supply --bsp and --date for other ephemeris dates."""
 
 import argparse
@@ -17,6 +18,7 @@ from ocs_scheduler.astronomy.pointing import radec_to_altaz
 SAMPLE = Path(skyfield.__file__).parent / "tests/data/de430-2015-03-02.bsp"
 
 
+# 比较两套天文库在指定日期和星历下算出的地平坐标。
 def compare(day, bsp, lon, lat, height):
     dates = [datetime.combine(day, time(), UTC) + timedelta(hours=i) for i in range(24)]
     times = Time(dates)

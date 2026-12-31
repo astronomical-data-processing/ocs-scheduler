@@ -1,3 +1,4 @@
+# 按观测夜回放外部月度计划，导出各目标的模拟执行情况。
 """Replay the 2 m example CSV with ICRS coordinates at epoch J2000.0. Each night has its own queue and synthetic telemetry."""
 
 import argparse
@@ -9,12 +10,13 @@ from zoneinfo import ZoneInfo
 
 import yaml
 
-from ocs_scheduler.algorithm import prepare_night, select_next
+from ocs_scheduler.algorithm import select_next
 from ocs_scheduler.astronomy.duration import duration
 from ocs_scheduler.models import Conditions, ObservationContext, ObservationRequest, QueueItem, Site
 
 
-def replay(plan, config, output, *, imaging_only=False, window_order=False):
+# 按夜分组 CSV 目标，在模拟时钟上重复选源并写出结果。
+def replay(plan, config, output, *, imaging_only=False):
     with plan.open(encoding="utf-8-sig", newline="") as f:
         rows = list(csv.DictReader(f))
     if not rows or len({r["SUN_LIM"] for r in rows}) != 1:
@@ -79,13 +81,14 @@ def replay(plan, config, output, *, imaging_only=False, window_order=False):
             ]
         )
 
+        # 将一个目标的实际模拟时段或未排入状态写入输出表。
         def record(item, status, begin=None, end=None):
             r = item.request
             counts[status, r.mode] += 1
             writer.writerow(
                 [
                     start.date(),
-                    original_ids[item.qid],
+                    item.qid,
                     r.target,
                     r.mode,
                     r.filter,
@@ -100,22 +103,6 @@ def replay(plan, config, output, *, imaging_only=False, window_order=False):
         for start, items in sorted(by_night.items()):
             now = items[0].request.start
             stop = now + timedelta(hours=14)
-            if window_order:
-                if any(i.request.level != "L1" for i in items):
-                    raise ValueError("the experimental comparison uses an all-L1 plan")
-                # Derive a latest feasible start with the same geometry as the regular planner.
-                planning = [
-                    i.model_copy(
-                        update={"request": i.request.model_copy(update={"level": "normal"})}
-                    )
-                    for i in items
-                ]
-                latest = prepare_night(planning, site, now, stop)
-                items.sort(key=lambda i: (latest.get(i.qid, stop), i.qid))
-                original_ids = {rank: i.qid for rank, i in enumerate(items, 1)}
-                items = [i.model_copy(update={"qid": rank}) for rank, i in enumerate(items, 1)]
-            else:
-                original_ids = {i.qid: i.qid for i in items}
             while items and now < stop:
                 c = Conditions(observed_at=now, safe=True, automatic=True, idle=True, cloud_pct=0)
                 decision = select_next(items, ObservationContext(site=site, now=now, conditions=c))
@@ -142,11 +129,6 @@ if __name__ == "__main__":
     parser.add_argument("plan", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--imaging-only", action="store_true")
-    parser.add_argument(
-        "--window-order",
-        action="store_true",
-        help="experimental L1 admission order by latest start",
-    )
     args = parser.parse_args()
     if args.plan.resolve() == args.output.resolve():
         parser.error("output must differ from the input plan")
@@ -155,5 +137,4 @@ if __name__ == "__main__":
         Path(__file__).resolve().parents[1] / "config/scheduler.yaml",
         args.output,
         imaging_only=args.imaging_only,
-        window_order=args.window_order,
     )
